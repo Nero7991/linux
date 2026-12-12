@@ -1392,27 +1392,21 @@ static void __init setup_vm_final(void)
 
 #ifdef CONFIG_ESP32S31_RADIO
 	/*
-	 * EXPERIMENT (radio stage 1). Espressif's radio libraries and the mask
-	 * ROM code they call use absolute physical addresses for peripherals,
-	 * internal SRAM and the ROM itself. Give init_mm supervisor-only
-	 * identity megapages for those ranges. They sit in the user half of the
-	 * address space, so no process page table has them: only a kernel
-	 * thread that has adopted init_mm (kthread_use_mm) may run that code.
-	 * Interrupt handlers running radio code will need a real solution
-	 * (the leaves copied into every mm and excluded from user mappings).
+	 * Supervisor-only identity megapages for the ESP32-S31 radio
+	 * (asm/esp32s31_radio_map.h). pgd_alloc() copies these entries into
+	 * every process page table.
 	 */
-	create_pgd_mapping(swapper_pg_dir, 0x20000000, 0x20000000,
-			   PGDIR_SIZE, PAGE_KERNEL);	/* modem, HP peripherals */
-	create_pgd_mapping(swapper_pg_dir, 0x20400000, 0x20400000,
-			   PGDIR_SIZE, PAGE_KERNEL);	/* clocks, PMU, eFuse */
-	create_pgd_mapping(swapper_pg_dir, 0x20800000, 0x20800000,
-			   PGDIR_SIZE, PAGE_KERNEL);	/* LP peripherals, TSENS */
-	create_pgd_mapping(swapper_pg_dir, 0x2c000000, 0x2c000000,
-			   PGDIR_SIZE, PAGE_KERNEL);	/* cache registers */
-	create_pgd_mapping(swapper_pg_dir, 0x2f000000, 0x2f000000,
-			   PGDIR_SIZE, PAGE_KERNEL_EXEC);	/* internal SRAM */
-	create_pgd_mapping(swapper_pg_dir, 0x2f800000, 0x2f800000,
-			   PGDIR_SIZE, PAGE_KERNEL_READ_EXEC);	/* mask ROM */
+	{
+		static const unsigned long base[S31_RADIO_WINDOW_COUNT] __initconst =
+			S31_RADIO_WINDOWS;
+		int i;
+
+		for (i = 0; i < S31_RADIO_WINDOW_COUNT; i++)
+			create_pgd_mapping(swapper_pg_dir, base[i], base[i], PGDIR_SIZE,
+					   base[i] == 0x2f000000UL ? PAGE_KERNEL_EXEC :
+					   base[i] == 0x2f800000UL ? PAGE_KERNEL_READ_EXEC :
+					   PAGE_KERNEL);
+	}
 #endif
 
 #ifdef CONFIG_KASAN

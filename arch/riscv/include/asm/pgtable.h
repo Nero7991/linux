@@ -170,6 +170,10 @@ extern struct pt_alloc_ops pt_ops __meminitdata;
 
 #ifdef CONFIG_MMU
 /* Number of PGD entries that a user-mode program can use */
+#ifndef __ASSEMBLER__
+#include <asm/esp32s31_radio_map.h>
+#endif
+
 #define USER_PTRS_PER_PGD   (TASK_SIZE / PGDIR_SIZE)
 
 /* Page protection bits */

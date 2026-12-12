@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #include <asm/sbi.h>
 #include <asm/tlb.h>
+#include <asm/esp32s31_radio_map.h>
 
 #ifdef CONFIG_MMU
 #define __HAVE_ARCH_PUD_FREE
@@ -106,6 +107,22 @@ static inline void sync_kernel_mappings(pgd_t *pgd)
 	memcpy(pgd + USER_PTRS_PER_PGD,
 	       init_mm.pgd + USER_PTRS_PER_PGD,
 	       (PTRS_PER_PGD - USER_PTRS_PER_PGD) * sizeof(pgd_t));
+
+#ifdef CONFIG_ESP32S31_RADIO
+	/*
+	 * The radio identity megapages sit in the user half of the address
+	 * space. Radio interrupt handlers need them whatever task they
+	 * interrupt, so every page table gets them. They are supervisor-only
+	 * and no user mapping can be created over them (arch_mmap_check).
+	 */
+	{
+		static const unsigned long base[S31_RADIO_WINDOW_COUNT] = S31_RADIO_WINDOWS;
+		int i;
+
+		for (i = 0; i < S31_RADIO_WINDOW_COUNT; i++)
+			pgd[pgd_index(base[i])] = init_mm.pgd[pgd_index(base[i])];
+	}
+#endif
 }
 
 static inline pgd_t *pgd_alloc(struct mm_struct *mm)

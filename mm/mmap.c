@@ -859,6 +859,14 @@ __get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
 	if (offset_in_page(addr))
 		return -EINVAL;
 
+	/*
+	 * Check the address that was picked, too: an architecture may have
+	 * ranges that no mapping may cover (ESP32-S31 radio identity windows).
+	 */
+	error = arch_mmap_check(addr, len, flags);
+	if (error)
+		return error;
+
 	error = security_mmap_addr(addr);
 	return error ? error : addr;
 }
