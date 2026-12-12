@@ -61,6 +61,25 @@ static inline void s31c_stat(void) { }
 static inline int s31c_set(const char *what, int val) { return -EOPNOTSUPP; }
 #endif
 
+/* esp32s31-radio.c, for the HCI device; radio task, s31r_lock held. */
+int s31b_bringup(void);
+int s31b_reset_quiet(void);
+
+/* esp32s31-radio-hci.c */
+#ifdef CONFIG_ESP32S31_RADIO_BT_HCI
+int s31h_init(void);
+int s31h_register(void);
+bool s31h_running(void);
+bool s31h_rx(const u8 *pkt, u32 len);
+void s31h_stat(void);
+#else
+static inline int s31h_init(void) { return 0; }
+static inline int s31h_register(void) { return -EOPNOTSUPP; }
+static inline bool s31h_running(void) { return false; }
+static inline bool s31h_rx(const u8 *pkt, u32 len) { return false; }
+static inline void s31h_stat(void) { }
+#endif
+
 /*
  * Imported by the payload (tools/radio-payload/glue/s31_kernel.h in the board
  * repository is the other side of this list).

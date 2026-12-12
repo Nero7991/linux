@@ -28,3 +28,24 @@ config ESP32S31_RADIO_CFG80211
 	  Espressif's Wi-Fi library, "iw dev wlan0 scan" scans through it,
 	  "iw dev wlan0 connect" joins an open network and frames pass between
 	  wlan0 and the library. Encrypted networks are not supported yet.
+
+config ESP32S31_RADIO_BT_HCI
+	bool "ESP32-S31 radio: Bluetooth HCI device"
+	depends on ESP32S31_RADIO && BT=y && BT_LE
+	default y
+	help
+	  Registers the Bluetooth LE controller of the payload with the
+	  kernel's Bluetooth core as hci0. Opening the device initialises and
+	  enables Espressif's controller; closing it sends an HCI Reset and
+	  leaves the controller enabled, because disabling it does not work yet.
+
+config ESP32S31_RADIO_BT_HCI_DEFER
+	bool "ESP32-S31 radio: register hci0 on request only"
+	depends on ESP32S31_RADIO_BT_HCI
+	help
+	  The Bluetooth core powers a controller on once when it is registered,
+	  which initialises and enables the Bluetooth controller at boot. With
+	  this option hci0 is registered by "echo bt register > /proc/s31radio"
+	  instead, so that a boot can use Wi-Fi first or leave the radio alone.
+
+	  If unsure, say N.

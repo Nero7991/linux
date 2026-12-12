@@ -619,6 +619,11 @@ static int s31r_wifi(char *args)
  *                wait, scan disable; prints report and advertiser counts
  *   bt hci <hex bytes>   one H4 packet as given, type byte first
  *   bt stat, bt all (init, enable, test)
+ *   bt register  register hci0 now (only needed with
+ *                CONFIG_ESP32S31_RADIO_BT_HCI_DEFER)
+ *
+ * Stage 6b (esp32s31-radio-hci.c) registers hci0 with the kernel's Bluetooth
+ * core. While hci0 is up, only "bt stat" is accepted here.
  *   bt disable force   known not to work, see s31b_exec()
  */
 #define S31B_MAX_ADV	256
@@ -680,6 +685,9 @@ void s31k_bt_rx(const u8 *p, u32 len)
 	u32 i, n;
 
 	s31b_events++;
+	/* Stage 6b: while hci0 is open every packet belongs to the HCI core. */
+	if (s31h_rx(p, len))
+		return;
 	if (len < 3 || p[0] != 0x04) {
 		s31b_dropped++;
 		pr_info("bt: rx type %02x len %u (not an event)\n", len ? p[0] : 0, len);
@@ -711,8 +719,9 @@ void s31k_bt_rx(const u8 *p, u32 len)
 	}
 }
 
-static int s31b_cmd(const char *name, u16 opcode, const u8 *params, u8 plen)
+static int s31b_cmd_opt(const char *name, u16 opcode, const u8 *params, u8 plen, bool quiet)
 {
+	bool verbose = s31b_verbose_events;
 	u8 buf[4 + 64];
 	ktime_t t0;
 	int r;
@@ -728,19 +737,31 @@ static int s31b_cmd(const char *name, u16 opcode, const u8 *params, u8 plen)
 	reinit_completion(&s31b_cmd_done);
 	s31b_want_opcode = opcode;
 	s31b_cmd_status = 0xff;
+	if (quiet)
+		s31b_verbose_events = false;
 	t0 = ktime_get();
 	r = s31b_hci_send(buf, 4 + plen);
 	if (r) {
+		s31b_verbose_events = verbose;
 		pr_info("bt: %s (opcode 0x%04x): send failed 0x%x\n", name, opcode, r);
 		return -EIO;
 	}
-	if (!wait_for_completion_timeout(&s31b_cmd_done, 2 * HZ)) {
+	r = wait_for_completion_timeout(&s31b_cmd_done, 2 * HZ) ? 0 : -ETIMEDOUT;
+	s31b_want_opcode = 0;
+	s31b_verbose_events = verbose;
+	if (r) {
 		pr_info("bt: %s (opcode 0x%04x): NO ANSWER within 2 s\n", name, opcode);
-		return -ETIMEDOUT;
+		return r;
 	}
-	pr_info("bt: %s (opcode 0x%04x): answered after %lld us, status 0x%02x\n", name, opcode,
-		ktime_us_delta(ktime_get(), t0), s31b_cmd_status);
+	if (!quiet || s31b_cmd_status)
+		pr_info("bt: %s (opcode 0x%04x): answered after %lld us, status 0x%02x\n", name,
+			opcode, ktime_us_delta(ktime_get(), t0), s31b_cmd_status);
 	return s31b_cmd_status ? -EIO : 0;
+}
+
+static int s31b_cmd(const char *name, u16 opcode, const u8 *params, u8 plen)
+{
+	return s31b_cmd_opt(name, opcode, params, plen, false);
 }
 
 static int s31b_do_init(void)
@@ -770,6 +791,27 @@ static int s31b_do_enable(void)
 	s31r_clk_show("bt enable");
 	s31k_stat();
 	return r ? -EIO : 0;
+}
+
+/*
+ * For the HCI device (esp32s31-radio-hci.c). Both are called from a radio
+ * task with s31r_lock held.
+ */
+int s31b_bringup(void)
+{
+	int r = s31b_status() >= 1 ? 0 : s31b_do_init();
+
+	if (!r && s31b_status() < 2)
+		r = s31b_do_enable();
+	return r;
+}
+
+/* HCI Reset through the raw path: stops scanning, back to standby. */
+int s31b_reset_quiet(void)
+{
+	if (s31b_status() < 2)
+		return 0;
+	return s31b_cmd_opt("reset (hci0 closed)", 0x0c03, NULL, 0, true);
 }
 
 static int s31b_test(void)
@@ -836,6 +878,13 @@ static int s31b_exec(char *args)
 
 	if (!sub || !*sub)
 		return -EINVAL;
+	if (!strcmp(sub, "register"))
+		return s31h_register();
+	/* While hci0 is up the controller belongs to the HCI core. */
+	if (s31h_running() && strcmp(sub, "stat")) {
+		pr_info("bt: hci0 is up, raw commands are refused\n");
+		return -EBUSY;
+	}
 	if (!strcmp(sub, "init"))
 		return s31b_do_init();
 	if (!strcmp(sub, "enable"))
@@ -891,6 +940,7 @@ static int s31b_exec(char *args)
 	if (!strcmp(sub, "stat")) {
 		pr_info("bt: controller status %d, events %lu, not events %lu\n", s31b_status(),
 			s31b_events, s31b_dropped);
+		s31h_stat();
 		s31r_clk_show("bt stat");
 		s31k_stat();
 		return 0;
@@ -1179,6 +1229,8 @@ static int __init s31r_init(void)
 				 s31r_payload_data_end - s31r_payload_data_start, GFP_KERNEL);
 	if (s31c_init())
 		pr_err("cfg80211 registration failed\n");
+	if (s31h_init())
+		pr_err("Bluetooth HCI device setup failed\n");
 	return 0;
 }
 late_initcall(s31r_init);
