@@ -119,6 +119,8 @@ void s31k_scan_frame(u32 type, const u8 *frame, u32 len, const u8 *sender,
 void s31k_sta_event(u32 connected, const u8 *bssid, u32 channel, u32 reason,
 		    int rssi, u32 aid);
 void s31k_sta_rx(const u8 *frame, u32 len);
+/* Stage 6a: one H4 packet from the Bluetooth controller. */
+void s31k_bt_rx(const u8 *pkt, u32 len);
 
 /* Entry points of the payload (ILP32F code, integer arguments only). */
 struct s31w_ap {
@@ -182,6 +184,12 @@ void s31w_conn_stat(u32 *out);
 int s31w_ap_info(struct s31w_rec *out);
 int s31w_tx(const void *frame, u32 len);
 int s31w_rx_enable(int on);
+/* Stage 6a: Bluetooth controller (ESP-IDF's, HCI through its VHCI calls). */
+int s31b_init(int cpu_mhz);
+int s31b_enable(void);
+int s31b_disable(void);
+int s31b_status(void);
+int s31b_hci_send(const u8 *pkt, u32 len);
 int s31w_phy_enable(int cpu_mhz);
 int s31w_phy_disable(void);
 

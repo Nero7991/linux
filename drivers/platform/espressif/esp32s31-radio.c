@@ -36,6 +36,7 @@
 
 #include <linux/completion.h>
 #include <linux/crc32.h>
+#include <linux/delay.h>
 #include <linux/hrtimer.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -603,6 +604,287 @@ static int s31r_wifi(char *args)
 	return -EINVAL;
 }
 
+/* ------------------------------------------------- stage 6a: Bluetooth */
+
+/*
+ * The Bluetooth controller of the payload, driven with raw HCI from
+ * /proc/s31radio. No hci_dev yet: commands are built here and the
+ * controller's answers are printed. Device addresses are never printed.
+ *
+ *   bt init      esp_bt_controller_init()
+ *   bt enable    esp_bt_controller_enable(), registers the receive callback
+ *   bt test      HCI Reset, Read Local Version Information, Read BD_ADDR
+ *   bt scan [s]  passive LE scan (receive only) for s seconds, default 5:
+ *                event masks, LE Set Scan Parameters (passive), scan enable,
+ *                wait, scan disable; prints report and advertiser counts
+ *   bt hci <hex bytes>   one H4 packet as given, type byte first
+ *   bt disable, bt stat, bt all (init, enable, test)
+ */
+#define S31B_MAX_ADV	256
+
+static DECLARE_COMPLETION(s31b_cmd_done);
+static u16 s31b_want_opcode;
+static u8 s31b_cmd_status;
+static bool s31b_verbose_events = true;
+static unsigned long s31b_events, s31b_adv_reports, s31b_adv_packets, s31b_dropped;
+static int s31b_rssi_min, s31b_rssi_max;
+static u64 s31b_adv_key[S31B_MAX_ADV];
+static unsigned int s31b_adv_count, s31b_adv_public;
+
+static void s31b_scan_reset(void)
+{
+	s31b_adv_reports = 0;
+	s31b_adv_packets = 0;
+	s31b_adv_count = 0;
+	s31b_adv_public = 0;
+	s31b_rssi_min = 127;
+	s31b_rssi_max = -128;
+}
+
+/* LE Advertising Report, one report per event (what this controller sends). */
+static void s31b_adv_report(const u8 *p, u32 len)
+{
+	unsigned int i;
+	u64 key = 0;
+	s8 rssi;
+
+	s31b_adv_packets++;
+	s31b_adv_reports += p[4];
+	if (p[4] != 1 || len < 15 || len != 15u + p[13])
+		return;
+	rssi = (s8)p[len - 1];
+	if (rssi != 127) {
+		s31b_rssi_min = min_t(int, s31b_rssi_min, rssi);
+		s31b_rssi_max = max_t(int, s31b_rssi_max, rssi);
+	}
+	for (i = 0; i < 7; i++)
+		key = key << 8 | p[6 + i];	/* address type, address */
+	key |= 1ULL << 63;
+	for (i = 0; i < s31b_adv_count; i++)
+		if (s31b_adv_key[i] == key)
+			return;
+	if (s31b_adv_count < S31B_MAX_ADV) {
+		s31b_adv_key[s31b_adv_count++] = key;
+		if (p[6] == 0)
+			s31b_adv_public++;
+	}
+}
+
+/* Called by the payload from the controller task. */
+void s31k_bt_rx(const u8 *p, u32 len)
+{
+	char line[3 * 40 + 1];
+	u16 opcode = 0;
+	bool bdaddr;
+	u32 i, n;
+
+	s31b_events++;
+	if (len < 3 || p[0] != 0x04) {
+		s31b_dropped++;
+		pr_info("bt: rx type %02x len %u (not an event)\n", len ? p[0] : 0, len);
+		return;
+	}
+	if (p[1] == 0x3e && len >= 5 && p[3] == 0x02) {
+		s31b_adv_report(p, len);
+		return;
+	}
+	if (p[1] == 0x0e && len >= 7)		/* Command Complete */
+		opcode = p[4] | p[5] << 8;
+	else if (p[1] == 0x0f && len >= 7)	/* Command Status */
+		opcode = p[5] | p[6] << 8;
+	/* Read BD_ADDR answer: status, then the six address bytes. */
+	bdaddr = p[1] == 0x0e && opcode == 0x1009;
+	if (s31b_verbose_events) {
+		n = min_t(u32, len, 40);
+		for (i = 0; i < n; i++) {
+			if (bdaddr && i >= 7)
+				sprintf(line + 3 * i, " xx");
+			else
+				sprintf(line + 3 * i, " %02x", p[i]);
+		}
+		pr_info("bt: event len %u:%s%s\n", len, line, len > n ? " ..." : "");
+	}
+	if (opcode && opcode == s31b_want_opcode) {
+		s31b_cmd_status = p[1] == 0x0e ? p[6] : p[3];
+		complete(&s31b_cmd_done);
+	}
+}
+
+static int s31b_cmd(const char *name, u16 opcode, const u8 *params, u8 plen)
+{
+	u8 buf[4 + 64];
+	ktime_t t0;
+	int r;
+
+	if (plen > 64)
+		return -EINVAL;
+	buf[0] = 0x01;
+	buf[1] = opcode & 0xff;
+	buf[2] = opcode >> 8;
+	buf[3] = plen;
+	if (plen)
+		memcpy(buf + 4, params, plen);
+	reinit_completion(&s31b_cmd_done);
+	s31b_want_opcode = opcode;
+	s31b_cmd_status = 0xff;
+	t0 = ktime_get();
+	r = s31b_hci_send(buf, 4 + plen);
+	if (r) {
+		pr_info("bt: %s (opcode 0x%04x): send failed 0x%x\n", name, opcode, r);
+		return -EIO;
+	}
+	if (!wait_for_completion_timeout(&s31b_cmd_done, 2 * HZ)) {
+		pr_info("bt: %s (opcode 0x%04x): NO ANSWER within 2 s\n", name, opcode);
+		return -ETIMEDOUT;
+	}
+	pr_info("bt: %s (opcode 0x%04x): answered after %lld us, status 0x%02x\n", name, opcode,
+		ktime_us_delta(ktime_get(), t0), s31b_cmd_status);
+	return s31b_cmd_status ? -EIO : 0;
+}
+
+static int s31b_do_init(void)
+{
+	ktime_t t0;
+	int r;
+
+	s31r_pmu_prep(true, true);
+	pr_info("bt: s_ticks_per_us (rom) %u, free sram %u\n", rd(0x2f07fa2c),
+		(u32)s31k_free_heap());
+	t0 = ktime_get();
+	r = s31b_init(S31R_CPU_MHZ);
+	pr_info("bt: esp_bt_controller_init returned %d (0x%x) after %lld us, status %d\n", r, r,
+		ktime_us_delta(ktime_get(), t0), s31b_status());
+	s31r_clk_show("bt init");
+	s31k_stat();
+	return r ? -EIO : 0;
+}
+
+static int s31b_do_enable(void)
+{
+	ktime_t t0 = ktime_get();
+	int r = s31b_enable();
+
+	pr_info("bt: esp_bt_controller_enable returned %d (0x%x) after %lld us, status %d\n", r, r,
+		ktime_us_delta(ktime_get(), t0), s31b_status());
+	s31r_clk_show("bt enable");
+	s31k_stat();
+	return r ? -EIO : 0;
+}
+
+static int s31b_test(void)
+{
+	int r;
+
+	r = s31b_cmd("reset", 0x0c03, NULL, 0);
+	if (!r)
+		r = s31b_cmd("read local version", 0x1001, NULL, 0);
+	if (!r)
+		r = s31b_cmd("read bd_addr", 0x1009, NULL, 0);
+	return r;
+}
+
+static int s31b_scan(unsigned int secs)
+{
+	/* LE Set Scan Parameters: passive, interval and window 100 ms, public, accept all. */
+	static const u8 params[] = { 0x00, 0xa0, 0x00, 0xa0, 0x00, 0x00, 0x00 };
+	static const u8 on[] = { 0x01, 0x00 }, off[] = { 0x00, 0x00 };
+	/*
+	 * After a reset the event mask leaves LE Meta events (bit 61) off, so
+	 * no advertising report would reach the host. What a host sets first.
+	 */
+	static const u8 evmask[] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f };
+	static const u8 le_evmask[] = { 0x1f, 0, 0, 0, 0, 0, 0, 0 };
+	unsigned long n;
+	int r;
+
+	s31b_scan_reset();
+	r = s31b_cmd("set event mask", 0x0c01, evmask, sizeof(evmask));
+	if (!r)
+		r = s31b_cmd("le set event mask", 0x2001, le_evmask, sizeof(le_evmask));
+	if (!r)
+		r = s31b_cmd("le set scan parameters (passive)", 0x200b, params,
+			     sizeof(params));
+	if (!r)
+		r = s31b_cmd("le set scan enable 1", 0x200c, on, sizeof(on));
+	if (r)
+		return r;
+	msleep(secs * 1000);
+	r = s31b_cmd("le set scan enable 0", 0x200c, off, sizeof(off));
+	msleep(100);
+	n = s31b_adv_reports;
+	msleep(1000);
+	pr_info("bt: advertising reports in the second after the scan was disabled: %lu\n",
+		s31b_adv_reports - n);
+	if (s31b_adv_reports)
+		pr_info("bt: passive scan %u s: %lu advertising reports in %lu events, %u advertisers (%u public, %u random), rssi %d to %d dBm\n",
+			secs, s31b_adv_reports, s31b_adv_packets, s31b_adv_count, s31b_adv_public,
+			s31b_adv_count - s31b_adv_public, s31b_rssi_min, s31b_rssi_max);
+	else
+		pr_info("bt: passive scan %u s: no advertising report\n", secs);
+	s31k_stat();
+	return r;
+}
+
+static int s31b_exec(char *args)
+{
+	char *sub = args ? strsep(&args, " \t\n") : NULL;
+	u8 pkt[68];
+	u32 n = 0, v;
+	char *tok;
+	int r;
+
+	if (!sub || !*sub)
+		return -EINVAL;
+	if (!strcmp(sub, "init"))
+		return s31b_do_init();
+	if (!strcmp(sub, "enable"))
+		return s31b_do_enable();
+	if (!strcmp(sub, "test"))
+		return s31b_test();
+	if (!strcmp(sub, "all")) {
+		r = s31b_status() >= 1 ? 0 : s31b_do_init();
+		if (!r && s31b_status() < 2)
+			r = s31b_do_enable();
+		if (!r)
+			r = s31b_test();
+		return r;
+	}
+	if (!strcmp(sub, "scan")) {
+		v = 5;
+		tok = args ? strsep(&args, " \t\n") : NULL;
+		if (tok && *tok && (kstrtou32(tok, 0, &v) || v < 1 || v > 30))
+			return -EINVAL;
+		return s31b_scan(v);
+	}
+	if (!strcmp(sub, "hci")) {
+		while (args && (tok = strsep(&args, " \t\n")) != NULL) {
+			if (!*tok)
+				continue;
+			if (n == sizeof(pkt) || kstrtou32(tok, 16, &v) || v > 0xff)
+				return -EINVAL;
+			pkt[n++] = v;
+		}
+		if (n < 4 || pkt[0] != 0x01 || pkt[3] != n - 4)
+			return -EINVAL;
+		return s31b_cmd("hci", pkt[1] | pkt[2] << 8, pkt + 4, pkt[3]);
+	}
+	if (!strcmp(sub, "disable")) {
+		r = s31b_disable();
+		pr_info("bt: esp_bt_controller_disable returned %d (0x%x), status %d\n", r, r,
+			s31b_status());
+		s31r_clk_show("bt disable");
+		return r ? -EIO : 0;
+	}
+	if (!strcmp(sub, "stat")) {
+		pr_info("bt: controller status %d, events %lu, not events %lu\n", s31b_status(),
+			s31b_events, s31b_dropped);
+		s31r_clk_show("bt stat");
+		s31k_stat();
+		return 0;
+	}
+	return -EINVAL;
+}
+
 static int s31r_exec(char *line)
 {
 	char *cmd = strsep(&line, " \t\n");
@@ -646,6 +928,8 @@ static int s31r_exec(char *line)
 		return s31r_phy(line);
 	if (!strcmp(cmd, "wifi"))
 		return s31r_wifi(line);
+	if (!strcmp(cmd, "bt"))
+		return s31b_exec(line);
 	if (!strcmp(cmd, "phyen")) {
 		ktime_t t0;
 
