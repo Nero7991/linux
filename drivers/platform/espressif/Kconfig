@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config ESP32S31_RADIO
 	bool "ESP32-S31 radio bring-up (experimental)"
-	depends on ARCH_ESPRESSIF && 32BIT && MMU && PROC_FS
+	depends on ARCH_ESPRESSIF && 32BIT && MMU && PROC_FS && SMP
+	select PREEMPT_NOTIFIERS
+	select GENERIC_ALLOCATOR
 	help
 	  Experimental bring-up driver for the ESP32-S31 Wi-Fi/Bluetooth radio.
 	  It links a prebuilt payload object made from Espressif's binary radio
@@ -9,8 +11,9 @@ config ESP32S31_RADIO
 	  produced by tools/radio-payload/build.sh in the board repository and
 	  never committed) into the kernel and runs it in supervisor mode.
 
-	  Stage 1a: /proc/s31radio runs the PHY library initialisation from a
-	  kernel thread. It also adds supervisor identity mappings for the
-	  peripheral, internal SRAM and mask ROM address ranges to init_mm.
+	  /proc/s31radio runs the PHY initialisation and, from stage 2, brings
+	  up the Wi-Fi library and scans. It also puts supervisor identity
+	  mappings for the peripheral, internal SRAM and mask ROM address
+	  ranges into every page table and keeps user mappings out of them.
 
 	  If unsure, say N.

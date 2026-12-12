@@ -52,6 +52,8 @@
 #include <linux/uaccess.h>
 #include <asm/csr.h>
 
+#include "esp32s31-radio.h"
+
 /* Register blocks, physical == virtual inside a command thread. */
 #define HP_SYS_CLKRST		0x20587000
 #define HP_MODEM_CONF		(HP_SYS_CLKRST + 0x1e0)
@@ -93,8 +95,6 @@ char *get_phy_version_str(void);
 /* Writable state of the payload (tools/radio-payload/sections.lds). */
 extern char s31r_payload_data_start[], s31r_payload_data_end[];
 extern char s31r_payload_bss_start[], s31r_payload_bss_end[];
-
-long s31r_call_on_stack(void *fn, long a0, long a1, long a2, void *stack_top);
 
 /*
  * PHY init data for ESP32-S31, the values ESP-IDF 2ef4b3a9 passes
@@ -153,40 +153,6 @@ static void s31r_pc_show(void)
 				readl(b + BM_LOCKUP0 + 16 * i + 8),
 				readl(b + BM_LOCKUP0 + 16 * i + 12));
 	}
-}
-
-/* ---- glue the payload imports ---- */
-
-int s31r_phy_printf(const char *fmt, ...)
-{
-	char buf[200];
-	va_list ap;
-	int n;
-
-	va_start(ap, fmt);
-	n = vscnprintf(buf, sizeof(buf), fmt, ap);
-	va_end(ap);
-	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
-		buf[--n] = 0;
-	pr_info("phy: %s\n", buf);
-	return n;
-}
-
-int s31r_sprintf(char *out, const char *fmt, ...)
-{
-	va_list ap;
-	int n;
-
-	va_start(ap, fmt);
-	n = vsprintf(out, fmt, ap);
-	va_end(ap);
-	return n;
-}
-
-/* soc_xtal_freq_t: the value is the frequency in MHz. */
-int s31r_xtal_freq_get(void)
-{
-	return 40;
 }
 
 /*
@@ -259,20 +225,27 @@ static void s31r_payload_fresh(void)
  * ESP-IDF's pmu_init() makes at boot and our boot chain does not: the modem
  * clock gating code of the active state.
  */
-static void s31r_modem_clk(const char *opt)
+/*
+ * The two PMU settings ESP-IDF's pmu_init() makes at boot and our boot chain
+ * does not (stage 1a): without them the modem clock gates stay shut and the
+ * first baseband register access hangs the CPU.
+ */
+static void s31r_pmu_prep(bool pmu, bool icg_switch)
 {
-	bool pmu = !strstr(opt, "nopmu");
-	bool icg_switch = !strstr(opt, "noswitch");
-	bool wifipwr = !strstr(opt, "nowifipwr");
 	u32 v;
 
-	if (pmu) {
+	/*
+	 * Both latches are checked in PMU_CLK_STATE0 first. The switch update
+	 * strobe toggles the latched state: written a second time it turns the
+	 * switch off again (seen on the board: 91580002 -> 91480002).
+	 */
+	if (pmu && ((rd(PMU_CLK_STATE0) >> 21) & 3) != 2) {
 		/* PMU_HP_ACTIVE_DIG_ICG_MODEM_CODE = 2 (active), then latch it. */
 		v = rd(PMU_HP_ACTIVE_ICG_MODEM);
 		wr(PMU_HP_ACTIVE_ICG_MODEM, (v & 0x3fffffff) | 0x80000000);
 		wr(PMU_IMM_MODEM_ICG, BIT(31));
 	}
-	if (pmu && icg_switch) {
+	if (pmu && icg_switch && !(rd(PMU_CLK_STATE0) & BIT(20))) {
 		/*
 		 * PMU_HP_ACTIVE_ICG_SYS_CLOCK_EN, latched by UPDATE_DIG_ICG_SWITCH.
 		 * Without it the modem clock gates ignore the code above and the
@@ -281,6 +254,28 @@ static void s31r_modem_clk(const char *opt)
 		wr(PMU_HP_ACTIVE_SYSCLK, rd(PMU_HP_ACTIVE_SYSCLK) | BIT(27));
 		wr(PMU_IMM_SLEEP_SYSCLK, BIT(28));
 	}
+	if (pmu && (rd(PMU_CLK_STATE0) & 0x00700000) != 0x00500000)
+		pr_warn("pmu: clk_state0=%08x, modem clock gating is not in the expected state\n",
+			rd(PMU_CLK_STATE0));
+}
+
+static void s31r_clk_show(const char *what)
+{
+	pr_info("%s: modem_conf=%08x syscon clk_conf=%08x clk_conf1=%08x power_st=%08x\n", what,
+		rd(HP_MODEM_CONF), rd(MODEM_SYSCON + 0x04), rd(MODEM_SYSCON + 0x14),
+		rd(MODEM_SYSCON + 0x0c));
+	pr_info("%s: lpcon coex_lp=%08x wifi_lp=%08x clk_conf=%08x power_st=%08x pmu icg_modem=%08x clk_state0=%08x\n",
+		what, rd(MODEM_LPCON + 0x08), rd(MODEM_LPCON + 0x0c),
+		rd(MODEM_LPCON + 0x18), rd(MODEM_LPCON + 0x20),
+		rd(PMU_HP_ACTIVE_ICG_MODEM), rd(PMU_CLK_STATE0));
+}
+
+static void s31r_modem_clk(const char *opt)
+{
+	bool wifipwr = !strstr(opt, "nowifipwr");
+	u32 v;
+
+	s31r_pmu_prep(!strstr(opt, "nopmu"), !strstr(opt, "noswitch"));
 
 	/* Clock domain gating maps: ungated in the active and modem states. */
 	wr(MODEM_SYSCON + 0x0c, 0x64646400);
@@ -417,6 +412,143 @@ static int s31r_phy(char *args)
 	return 0;
 }
 
+/*
+ * ---- stage 2: Wi-Fi ----
+ *
+ *   echo "phyen"                 > ...  ESP-IDF's complete esp_phy_enable()
+ *   echo "wifi init [srxN] [drxN]" > ...  coex + esp_wifi_init_internal
+ *   echo "wifi start"            > ...  station mode, esp_wifi_start, wait
+ *                                        for WIFI_EVENT_STA_START
+ *   echo "wifi scan"             > ...  blocking scan, print the results
+ *   echo "wifi stop"             > ...  esp_wifi_stop
+ *   echo "wifi stat"             > ...  heap, tasks, interrupts, timers
+ *   echo "wifi all"              > ...  init, start, scan
+ *   echo "loglevel N"            > ...  library log level (default 3, info)
+ */
+
+/* CPU clock the boot chain sets (CPLL, 320 MHz); the ROM delay loop needs it. */
+#define S31R_CPU_MHZ		320
+#define WIFI_EVENT_SCAN_DONE	1
+#define WIFI_EVENT_STA_START	2
+#define S31R_MAX_AP		32
+
+static const char *s31r_authmode(u8 m)
+{
+	static const char * const n[] = {
+		"open", "wep", "wpa", "wpa2", "wpa/wpa2", "enterprise", "wpa3",
+		"wpa2/wpa3", "wapi", "owe",
+	};
+
+	return m < ARRAY_SIZE(n) ? n[m] : "other";
+}
+
+static int s31r_wifi_init(int srx, int drx)
+{
+	int r;
+
+	s31r_pmu_prep(true, true);
+	pr_info("wifi: s_ticks_per_us (rom) %u, free sram %u\n", rd(0x2f07fa2c),
+		(u32)s31k_free_heap());
+	r = s31w_init(S31R_CPU_MHZ, srx, drx);
+	pr_info("wifi: init returned %d (0x%x)\n", r, r);
+	s31r_clk_show("wifi init");
+	s31k_stat();
+	return r ? -EIO : 0;
+}
+
+static int s31r_wifi_start(void)
+{
+	int r;
+
+	s31k_event_clear(WIFI_EVENT_STA_START);
+	r = s31w_start();
+	pr_info("wifi: start returned %d (0x%x)\n", r, r);
+	if (r)
+		return -EIO;
+	r = s31k_wait_event(WIFI_EVENT_STA_START, 5000);
+	pr_info("wifi: WIFI_EVENT_STA_START %s\n", r ? "NOT seen within 5 s" : "received");
+	s31r_clk_show("wifi start");
+	s31k_stat();
+	return r;
+}
+
+static int s31r_wifi_scan(void)
+{
+	struct s31w_ap *ap;
+	int count = 0, r, n, i;
+	ktime_t t0 = ktime_get();
+
+	s31k_event_clear(WIFI_EVENT_SCAN_DONE);
+	r = s31w_scan(&count);
+	pr_info("wifi: scan returned %d (0x%x) after %lld ms, %d access points\n", r, r,
+		ktime_ms_delta(ktime_get(), t0), count);
+	if (r)
+		return -EIO;
+	ap = kcalloc(S31R_MAX_AP, sizeof(*ap), GFP_KERNEL);
+	if (!ap)
+		return -ENOMEM;
+	n = s31w_scan_get(ap, S31R_MAX_AP);
+	if (n < 0) {
+		pr_info("wifi: reading the scan records failed: 0x%x\n", -n);
+		kfree(ap);
+		return -EIO;
+	}
+	/* Network names and addresses are deliberately not printed. */
+	for (i = 0; i < n; i++)
+		pr_info("wifi: ap %2d: channel %2u rssi %4d auth %s 11%s%s%s%s ssid_len %u\n",
+			i + 1, ap[i].channel, ap[i].rssi, s31r_authmode(ap[i].authmode),
+			ap[i].phy_11b ? "b" : "", ap[i].phy_11g ? "g" : "",
+			ap[i].phy_11n ? "n" : "", ap[i].phy_11ax ? "ax" : "", ap[i].ssid_len);
+	pr_info("wifi: scan done, %d records\n", n);
+	kfree(ap);
+	s31k_stat();
+	return 0;
+}
+
+static int s31r_wifi(char *args)
+{
+	int srx = 0, drx = 0, r;
+	char *tok, *sub = NULL;
+
+	while ((tok = strsep(&args, " \t\n")) != NULL) {
+		if (!*tok || !strncmp(tok, "cpu", 3))
+			continue;
+		if (!strncmp(tok, "srx", 3) && !kstrtoint(tok + 3, 0, &srx))
+			continue;
+		if (!strncmp(tok, "drx", 3) && !kstrtoint(tok + 3, 0, &drx))
+			continue;
+		if (!sub)
+			sub = tok;
+	}
+	if (!sub)
+		return -EINVAL;
+	if (!strcmp(sub, "init"))
+		return s31r_wifi_init(srx, drx);
+	if (!strcmp(sub, "start"))
+		return s31r_wifi_start();
+	if (!strcmp(sub, "scan"))
+		return s31r_wifi_scan();
+	if (!strcmp(sub, "stop")) {
+		r = s31w_stop();
+		pr_info("wifi: stop returned %d (0x%x)\n", r, r);
+		return r ? -EIO : 0;
+	}
+	if (!strcmp(sub, "stat")) {
+		s31r_clk_show("wifi stat");
+		s31k_stat();
+		return 0;
+	}
+	if (!strcmp(sub, "all")) {
+		r = s31r_wifi_init(srx, drx);
+		if (!r)
+			r = s31r_wifi_start();
+		if (!r)
+			r = s31r_wifi_scan();
+		return r;
+	}
+	return -EINVAL;
+}
+
 static int s31r_exec(char *line)
 {
 	char *cmd = strsep(&line, " \t\n");
@@ -458,6 +590,34 @@ static int s31r_exec(char *line)
 	}
 	if (!strcmp(cmd, "phy"))
 		return s31r_phy(line);
+	if (!strcmp(cmd, "wifi"))
+		return s31r_wifi(line);
+	if (!strcmp(cmd, "phyen")) {
+		ktime_t t0;
+
+		s31r_pmu_prep(true, true);
+		pr_info("phyen: s_ticks_per_us (rom) %u\n", rd(0x2f07fa2c));
+		t0 = ktime_get();
+		s31w_phy_enable(S31R_CPU_MHZ);
+		pr_info("phyen: esp_phy_enable returned after %lld us\n",
+			ktime_us_delta(ktime_get(), t0));
+		s31r_clk_show("phyen");
+		pr_info("phyen: after: ana_pll_ctrl0=%08x rf_pwc=%08x wifi_bb_cfg=%08x i2c_ana_mst[0]=%08x\n",
+			rd(HP_SYS_CLKRST + 0x174), rd(PMU + 0x184),
+			rd(MODEM_SYSCON + 0x18), rd(I2C_ANA_MST));
+		return 0;
+	}
+	if (!strcmp(cmd, "phydis")) {
+		s31w_phy_disable();
+		s31r_clk_show("phydis");
+		return 0;
+	}
+	if (!strcmp(cmd, "loglevel")) {
+		a = strsep(&line, " \t\n");
+		if (!a || kstrtoint(a, 0, &s31k_loglevel))
+			return -EINVAL;
+		return 0;
+	}
 	if (!strcmp(cmd, "ftest")) {
 		/*
 		 * Does this core have F, and does it track sstatus.FS? Executes
@@ -484,13 +644,26 @@ struct s31r_cmd {
 	int ret;
 };
 
-static int s31r_thread(void *arg)
+static long s31r_exec_fn(void *arg)
 {
 	struct s31r_cmd *c = arg;
 
-	kthread_use_mm(&init_mm);
-	c->ret = s31r_exec(c->line);
-	kthread_unuse_mm(&init_mm);
+	return s31r_exec(c->line);
+}
+
+/*
+ * Runs as a radio task (F registers on and switched) on a 32 KiB stack. No
+ * kthread_use_mm(&init_mm) any more: every page table has the identity
+ * windows now.
+ */
+static int s31r_thread(void *arg)
+{
+	struct s31r_cmd *c = arg;
+	long ret = 0;
+	int err;
+
+	err = s31k_run(s31r_exec_fn, c, &ret);
+	c->ret = err ? err : ret;
 	complete(&c->done);
 	return 0;
 }
@@ -533,7 +706,7 @@ static ssize_t s31r_write(struct file *f, const char __user *ubuf, size_t len, l
 		set_cpus_allowed_ptr(current, cpumask_of(!cpu));
 
 	mutex_lock(&s31r_lock);
-	if (!strncmp(c->line, "phy", 3)) {
+	if (!strncmp(c->line, "phy ", 4) || !strcmp(c->line, "phy\n")) {
 		/* Armed here so that it runs on the writer's CPU, not the PHY one. */
 		s31r_pc_record_enable();
 		s31r_wd_cpu = cpu;
@@ -548,9 +721,11 @@ static ssize_t s31r_write(struct file *f, const char __user *ubuf, size_t len, l
 	if (IS_ERR(t)) {
 		ret = PTR_ERR(t);
 		kfree(c);
-	} else if (!wait_for_completion_timeout(&c->done, 15 * HZ)) {
+	} else if (!wait_for_completion_timeout(&c->done, 45 * HZ)) {
 		/* The thread faulted or hangs. It still owns c: leak it. */
 		pr_err("command did not finish\n");
+		s31r_pc_show();
+		s31k_stat();
 		ret = -ETIMEDOUT;
 	} else {
 		ret = c->ret;
@@ -639,6 +814,8 @@ static int __init s31r_init(void)
 	if (!proc_create("s31radio", 0600, NULL, &s31r_proc_ops))
 		return -ENOMEM;
 	proc_create_single("s31radio_cal", 0400, NULL, s31r_cal_show);
+	if (s31k_init())
+		pr_err("OS layer init failed\n");
 	s31r_data_snap = kmemdup(s31r_payload_data_start,
 				 s31r_payload_data_end - s31r_payload_data_start, GFP_KERNEL);
 	return 0;
