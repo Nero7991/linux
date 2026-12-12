@@ -45,6 +45,13 @@ MODULE_DEVICE_TABLE(of, esp32s3_acm_dt_ids);
 
 static struct uart_port *esp32s3_acm_ports[UART_NR];
 
+/*
+ * Set when a synchronous write timed out because nothing drains the IN
+ * endpoint (no USB host, or the host has not opened the port). While set,
+ * console output is dropped instead of waiting for every character.
+ */
+static bool esp32s3_acm_stalled[UART_NR];
+
 static void esp32s3_acm_write(struct uart_port *port, unsigned long reg, u32 v)
 {
 	writel(v, port->membase + reg);
@@ -137,15 +144,20 @@ static void esp32s3_acm_put_char(struct uart_port *port, u8 c)
 
 static void esp32s3_acm_put_char_sync(struct uart_port *port, u8 c)
 {
-	unsigned long timeout = jiffies + HZ;
+	unsigned int waited_us = 0;
 
 	while (!esp32s3_acm_tx_fifo_free(port)) {
-		if (time_after(jiffies, timeout)) {
-			dev_warn(port->dev, "timeout waiting for TX FIFO\n");
+		if (esp32s3_acm_stalled[port->line])
+			return;
+		/* udelay, not jiffies: this also runs before timekeeping is up */
+		if (waited_us >= 50000) {
+			esp32s3_acm_stalled[port->line] = true;
 			return;
 		}
-		cpu_relax();
+		udelay(10);
+		waited_us += 10;
 	}
+	esp32s3_acm_stalled[port->line] = false;
 	esp32s3_acm_put_char(port, c);
 	esp32s3_acm_push(port);
 }
