@@ -9,10 +9,20 @@
  *                               ESP-IDF reference captures
  *   echo "r ADDR [N]"  > ...    read N words at a physical address
  *   echo "w ADDR VAL"  > ...    write one word
- *   echo "clk [nopmu]" > ...    modem clock setup ESP-IDF does before PHY init
+ *   echo "clk [nopmu] [noswitch] [nowifipwr]" > ...
+ *                               modem clock setup ESP-IDF does before PHY init
  *   echo "ver"         > ...    print the PHY library version string
- *   echo "phy [MODE] [kstack|kmstack] [kmcal]" > ...
- *                               run register_chipv7_phy (MODE 2 = full cal)
+ *   echo "phy [MODE] [kstack|kmstack] [kmcal] [xN]" > ...
+ *                               run register_chipv7_phy (MODE 2 = full cal),
+ *                               N times; stack and calibration data default
+ *                               to internal SRAM, the options move them to
+ *                               the thread stack or kmalloc memory (PSRAM)
+ *   cat /proc/s31radio_cal      calibration data of the last run
+ *   echo "pc"          > ...    program counter and stack pointer of both
+ *                               cores from the SoC bus monitor (works while
+ *                               a core is stuck inside the PHY call)
+ *   A "cpu0" or "cpu1" word in any command picks the CPU it runs on
+ *   (default cpu1, so the console CPU survives a hang).
  *
  * Each command runs in its own kernel thread that adopts init_mm, where
  * arch/riscv/mm/init.c placed identity mappings for the peripheral, internal
@@ -38,20 +48,28 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <asm/csr.h>
-#include <asm/irq_regs.h>
-#include <asm/ptrace.h>
 
 /* Register blocks, physical == virtual inside a command thread. */
 #define HP_SYS_CLKRST		0x20587000
 #define HP_MODEM_CONF		(HP_SYS_CLKRST + 0x1e0)
 #define PMU			0x20704000
 #define PMU_HP_ACTIVE_ICG_MODEM	(PMU + 0x014)
+#define PMU_HP_ACTIVE_SYSCLK	(PMU + 0x030)
+#define PMU_IMM_SLEEP_SYSCLK	(PMU + 0x0f8)
 #define PMU_IMM_MODEM_ICG	(PMU + 0x104)
 #define PMU_CLK_STATE0		(PMU + 0x1c8)
 #define MODEM_SYSCON		0x20109c00
 #define MODEM_LPCON		0x2010f000
 #define I2C_ANA_MST		0x2010f800
 #define ROM_BASE		0x2f800000
+#define BUS_MONITOR		0x2d002000	/* not identity mapped: ioremap */
+#define BM_CORE1		0x88
+#define BM_RCD_EN		0x44
+#define BM_RCD_PC		0x48
+#define BM_RCD_SP		0x4c
+#define BM_LASTPC		0x60
+#define BM_DEBUG_MODE		0x64
+#define BM_LOCKUP0		0x68	/* cause, tval, iaddr, priv; then a second set */
 
 /*
  * Internal SRAM that nothing else uses today: OpenSBI ends at 0x2f024000,
@@ -83,6 +101,8 @@ static const u8 s31r_phy_init_data[128] = {
 	[127] = 0x51,
 };
 
+static u8 s31r_last_cal[S31R_CAL_SIZE];
+
 static inline u32 rd(u32 addr)
 {
 	return readl((void __iomem *)(unsigned long)addr);
@@ -91,6 +111,41 @@ static inline u32 rd(u32 addr)
 static inline void wr(u32 addr, u32 val)
 {
 	writel(val, (void __iomem *)(unsigned long)addr);
+}
+
+/* ---- SoC bus monitor: live PC/SP of each core ---- */
+
+static void __iomem *s31r_bm;
+static void __iomem *s31r_busmon_ctrl;
+
+static void s31r_pc_record_enable(void)
+{
+	/* Bus monitor clocks for both cores, then RECORDEN | PDEBUGEN. */
+	writel(readl(s31r_busmon_ctrl) | BIT(0) | BIT(4), s31r_busmon_ctrl);
+	writel(3, s31r_bm + BM_RCD_EN);
+	writel(3, s31r_bm + BM_CORE1 + BM_RCD_EN);
+}
+
+static void s31r_pc_show(void)
+{
+	int cpu, i;
+
+	s31r_pc_record_enable();
+	for (cpu = 0; cpu < 2; cpu++) {
+		void __iomem *b = s31r_bm + cpu * BM_CORE1;
+
+		for (i = 0; i < 3; i++)
+			pr_info("pc: core%d pc=%08x sp=%08x\n", cpu,
+				readl(b + BM_RCD_PC), readl(b + BM_RCD_SP));
+		pr_info("pc: core%d lastpc_before_exc=%08x debug_mode=%08x\n", cpu,
+			readl(b + BM_LASTPC), readl(b + BM_DEBUG_MODE));
+		for (i = 0; i < 2; i++)
+			pr_info("pc: core%d lockup%d cause=%08x tval=%08x iaddr=%08x priv=%08x\n",
+				cpu, i, readl(b + BM_LOCKUP0 + 16 * i),
+				readl(b + BM_LOCKUP0 + 16 * i + 4),
+				readl(b + BM_LOCKUP0 + 16 * i + 8),
+				readl(b + BM_LOCKUP0 + 16 * i + 12));
+	}
 }
 
 /* ---- glue the payload imports ---- */
@@ -127,24 +182,32 @@ int s31r_xtal_freq_get(void)
 	return 40;
 }
 
-/* ---- watchdog: where is the CPU if the call does not come back ---- */
+/*
+ * ---- watchdog: where is the CPU if the call does not come back ----
+ *
+ * Runs on the other CPU and reads the stuck core through the bus monitor: a
+ * core that stops taking interrupts cannot report on itself.
+ */
 
 static struct hrtimer s31r_wd;
-static struct task_struct *s31r_wd_task;
+static int s31r_wd_cpu;
 static int s31r_wd_left;
 
 static enum hrtimer_restart s31r_wd_fn(struct hrtimer *t)
 {
-	struct pt_regs *regs = get_irq_regs();
+	void __iomem *b = s31r_bm + s31r_wd_cpu * BM_CORE1;
 
 	if (s31r_wd_left <= 0)
 		return HRTIMER_NORESTART;
 	s31r_wd_left--;
-	if (regs && current == s31r_wd_task)
-		pr_info("wd: still in call, epc=%08lx ra=%08lx sp=%08lx status=%08lx\n",
-			regs->epc, regs->ra, regs->sp, regs->status);
-	else
-		pr_info("wd: cpu%d runs %s\n", smp_processor_id(), current->comm);
+	pr_info("wd: core%d pc=%08x sp=%08x pc=%08x lastpc_before_exc=%08x\n",
+		s31r_wd_cpu, readl(b + BM_RCD_PC), readl(b + BM_RCD_SP),
+		readl(b + BM_RCD_PC), readl(b + BM_LASTPC));
+	pr_info("wd: core%d last traps: cause=%08x tval=%08x iaddr=%08x priv=%x | cause=%08x tval=%08x iaddr=%08x priv=%x\n",
+		s31r_wd_cpu, readl(b + BM_LOCKUP0), readl(b + BM_LOCKUP0 + 4),
+		readl(b + BM_LOCKUP0 + 8), readl(b + BM_LOCKUP0 + 12),
+		readl(b + BM_LOCKUP0 + 16), readl(b + BM_LOCKUP0 + 20),
+		readl(b + BM_LOCKUP0 + 24), readl(b + BM_LOCKUP0 + 28));
 	hrtimer_forward_now(t, ms_to_ktime(500));
 	return HRTIMER_RESTART;
 }
@@ -159,8 +222,11 @@ static enum hrtimer_restart s31r_wd_fn(struct hrtimer *t)
  * ESP-IDF's pmu_init() makes at boot and our boot chain does not: the modem
  * clock gating code of the active state.
  */
-static void s31r_modem_clk(bool pmu)
+static void s31r_modem_clk(const char *opt)
 {
+	bool pmu = !strstr(opt, "nopmu");
+	bool icg_switch = !strstr(opt, "noswitch");
+	bool wifipwr = !strstr(opt, "nowifipwr");
 	u32 v;
 
 	if (pmu) {
@@ -168,6 +234,15 @@ static void s31r_modem_clk(bool pmu)
 		v = rd(PMU_HP_ACTIVE_ICG_MODEM);
 		wr(PMU_HP_ACTIVE_ICG_MODEM, (v & 0x3fffffff) | 0x80000000);
 		wr(PMU_IMM_MODEM_ICG, BIT(31));
+	}
+	if (pmu && icg_switch) {
+		/*
+		 * PMU_HP_ACTIVE_ICG_SYS_CLOCK_EN, latched by UPDATE_DIG_ICG_SWITCH.
+		 * Without it the modem clock gates ignore the code above and the
+		 * first baseband register access hangs the CPU.
+		 */
+		wr(PMU_HP_ACTIVE_SYSCLK, rd(PMU_HP_ACTIVE_SYSCLK) | BIT(27));
+		wr(PMU_IMM_SLEEP_SYSCLK, BIT(28));
 	}
 
 	/* Clock domain gating maps: ungated in the active and modem states. */
@@ -183,8 +258,8 @@ static void s31r_modem_clk(bool pmu)
 	v |= BIT(3) | BIT(4);
 	wr(HP_MODEM_CONF, v);
 
-	/* Analog I2C master clock. */
-	wr(MODEM_LPCON + 0x18, rd(MODEM_LPCON + 0x18) | BIT(2));
+	/* Analog I2C master clock, and the Wi-Fi power clock ESP-IDF has on. */
+	wr(MODEM_LPCON + 0x18, rd(MODEM_LPCON + 0x18) | BIT(2) | (wifipwr ? BIT(0) : 0));
 
 	/* Baseband reset pulse, then the PHY and calibration clock gates. */
 	v = rd(MODEM_SYSCON + 0x10);
@@ -206,8 +281,8 @@ static int s31r_phy(char *args)
 	enum { ST_SRAM, ST_THREAD, ST_KMALLOC } st = ST_SRAM;
 	bool kmcal = false;
 	void *km_stack = NULL, *km_cal = NULL, *cal, *stack_top = NULL;
-	int mode = 2, ret;
-	unsigned long status;
+	int mode = 2, ret, repeat = 1, i;
+	unsigned long status, status_after;
 	char *tok;
 	ktime_t t0, t1;
 
@@ -220,6 +295,10 @@ static int s31r_phy(char *args)
 			st = ST_KMALLOC;
 		else if (!strcmp(tok, "kmcal"))
 			kmcal = true;
+		else if (!strncmp(tok, "cpu", 3))
+			continue;
+		else if (tok[0] == 'x' && !kstrtoint(tok + 1, 0, &repeat))
+			continue;
 		else if (kstrtoint(tok, 0, &mode))
 			return -EINVAL;
 	}
@@ -251,33 +330,37 @@ static int s31r_phy(char *args)
 		st == ST_SRAM ? "sram" : st == ST_THREAD ? "thread" : "kmalloc",
 		raw_smp_processor_id());
 
-	s31r_wd_task = current;
-	s31r_wd_left = 6;
-	hrtimer_start(&s31r_wd, ms_to_ktime(500), HRTIMER_MODE_REL_PINNED);
 
-	/* ROM code may use F registers; nothing else in this kernel does. */
-	csr_set(CSR_SSTATUS, SR_FS_INITIAL);
-	status = csr_read(CSR_SSTATUS);
-	t0 = ktime_get();
-	if (stack_top)
-		ret = s31r_call_on_stack(register_chipv7_phy, (long)s31r_phy_init_data,
-					 (long)cal, mode, stack_top);
-	else
-		ret = register_chipv7_phy(s31r_phy_init_data, cal, mode);
-	t1 = ktime_get();
-	csr_clear(CSR_SSTATUS, SR_FS);
+	for (i = 0; i < repeat; i++) {
+		if (i)
+			memset(cal, 0, S31R_CAL_SIZE);
 
-	s31r_wd_left = 0;
-	hrtimer_cancel(&s31r_wd);
+		/* ROM code may use F registers; nothing else in this kernel does. */
+		csr_set(CSR_SSTATUS, SR_FS_INITIAL);
+		status = csr_read(CSR_SSTATUS);
+		t0 = ktime_get();
+		if (stack_top)
+			ret = s31r_call_on_stack(register_chipv7_phy,
+						 (long)s31r_phy_init_data, (long)cal, mode,
+						 stack_top);
+		else
+			ret = register_chipv7_phy(s31r_phy_init_data, cal, mode);
+		t1 = ktime_get();
+		status_after = csr_read(CSR_SSTATUS);
+		csr_clear(CSR_SSTATUS, SR_FS);
 
-	/* Bytes 4..11 of the calibration data hold the MAC address: not logged. */
-	pr_info("phy: register_chipv7_phy returned %d after %lld us (sstatus in call %08lx)\n",
-		ret, ktime_us_delta(t1, t0), status);
-	pr_info("phy: cal[0..3]=%*ph cal[12..27]=%*ph crc32(cal[12..])=%08x\n",
-		4, cal, 16, cal + 12, crc32_le(~0, cal + 12, S31R_CAL_SIZE - 12));
-	pr_info("phy: after: ana_pll_ctrl0=%08x rf_pwc=%08x wifi_bb_cfg=%08x i2c_ana_mst[0]=%08x\n",
-		rd(HP_SYS_CLKRST + 0x174), rd(PMU + 0x184), rd(MODEM_SYSCON + 0x18),
-		rd(I2C_ANA_MST));
+		s31r_wd_left = 0;
+		memcpy(s31r_last_cal, cal, S31R_CAL_SIZE);
+
+		/* Bytes 4..11 of the calibration data hold the MAC address: not logged. */
+		pr_info("phy: register_chipv7_phy returned %d after %lld us (sstatus before %08lx after %08lx)\n",
+			ret, ktime_us_delta(t1, t0), status, status_after);
+		pr_info("phy: cal[0..3]=%*ph cal[12..27]=%*ph crc32(cal[12..])=%08x\n",
+			4, cal, 16, cal + 12, crc32_le(~0, cal + 12, S31R_CAL_SIZE - 12));
+		pr_info("phy: after: ana_pll_ctrl0=%08x rf_pwc=%08x wifi_bb_cfg=%08x i2c_ana_mst[0]=%08x\n",
+			rd(HP_SYS_CLKRST + 0x174), rd(PMU + 0x184), rd(MODEM_SYSCON + 0x18),
+			rd(I2C_ANA_MST));
+	}
 
 	kfree(km_stack);
 	kfree(km_cal);
@@ -316,7 +399,7 @@ static int s31r_exec(char *line)
 		return 0;
 	}
 	if (!strcmp(cmd, "clk")) {
-		s31r_modem_clk(!(line && strstr(line, "nopmu")));
+		s31r_modem_clk(line ? line : "");
 		return 0;
 	}
 	if (!strcmp(cmd, "ver")) {
@@ -351,7 +434,7 @@ static ssize_t s31r_write(struct file *f, const char __user *ubuf, size_t len, l
 {
 	struct task_struct *t;
 	struct s31r_cmd *c;
-	int ret;
+	int ret, cpu = 1;
 
 	if (len == 0 || len >= sizeof(c->line))
 		return -EINVAL;
@@ -364,8 +447,37 @@ static ssize_t s31r_write(struct file *f, const char __user *ubuf, size_t len, l
 	}
 	init_completion(&c->done);
 
+	if (!strncmp(c->line, "pc", 2)) {
+		/* No identity mapping needed, and must not depend on a stuck CPU. */
+		s31r_pc_show();
+		kfree(c);
+		return len;
+	}
+	if (strstr(c->line, "cpu0"))
+		cpu = 0;
+	if (!cpu_online(cpu))
+		cpu = raw_smp_processor_id();
+	/*
+	 * Move the writer (the shell) to the other CPU for good. If the
+	 * command hangs its CPU, timers armed there never fire, including
+	 * the timeout below.
+	 */
+	if (cpu_online(!cpu))
+		set_cpus_allowed_ptr(current, cpumask_of(!cpu));
+
 	mutex_lock(&s31r_lock);
-	t = kthread_run(s31r_thread, c, "s31radio");
+	if (!strncmp(c->line, "phy", 3)) {
+		/* Armed here so that it runs on the writer's CPU, not the PHY one. */
+		s31r_pc_record_enable();
+		s31r_wd_cpu = cpu;
+		s31r_wd_left = 6;
+		hrtimer_start(&s31r_wd, ms_to_ktime(500), HRTIMER_MODE_REL_PINNED);
+	}
+	t = kthread_create(s31r_thread, c, "s31radio");
+	if (!IS_ERR(t)) {
+		kthread_bind(t, cpu);
+		wake_up_process(t);
+	}
 	if (IS_ERR(t)) {
 		ret = PTR_ERR(t);
 		kfree(c);
@@ -423,6 +535,22 @@ static int s31r_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+/* Calibration data of the last PHY run, MAC address bytes blanked. */
+static int s31r_cal_show(struct seq_file *m, void *v)
+{
+	u8 line[16];
+	int i, j;
+
+	for (i = 0; i < S31R_CAL_SIZE; i += 16) {
+		memcpy(line, s31r_last_cal + i, 16);
+		for (j = 0; j < 16; j++)
+			if (i + j >= 4 && i + j < 12)
+				line[j] = 0;
+		seq_printf(m, "CALOUT %04x %*ph\n", i, 16, line);
+	}
+	return 0;
+}
+
 static int s31r_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, s31r_show, NULL);
@@ -439,8 +567,11 @@ static const struct proc_ops s31r_proc_ops = {
 static int __init s31r_init(void)
 {
 	hrtimer_setup(&s31r_wd, s31r_wd_fn, CLOCK_MONOTONIC, HRTIMER_MODE_REL_PINNED);
+	s31r_bm = ioremap(BUS_MONITOR, 0x1000);
+	s31r_busmon_ctrl = ioremap(HP_SYS_CLKRST, 0x1000) + 0x48;
 	if (!proc_create("s31radio", 0600, NULL, &s31r_proc_ops))
 		return -ENOMEM;
+	proc_create_single("s31radio_cal", 0400, NULL, s31r_cal_show);
 	return 0;
 }
 late_initcall(s31r_init);
