@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * ESP32-S31 radio, stage 3: cfg80211 fullmac station interface, scan only.
+ * ESP32-S31 radio: cfg80211 fullmac station interface. Stage 3: scan.
+ * Stage 4: connection to an open network and the data path.
  *
  * One wiphy and one station netdev (wlan0) on top of Espressif's Wi-Fi
  * library, which runs inside the kernel (esp32s31-radio.c, -osal.c):
  *
  *   ip link set wlan0 up     esp_wifi_init (first time), set_mode(STA), start
  *   iw dev wlan0 scan        esp_wifi_scan_start, results to cfg80211
+ *   iw dev wlan0 connect X   esp_wifi_set_config, esp_wifi_connect (open only)
+ *   iw dev wlan0 disconnect  esp_wifi_disconnect
  *   ip link set wlan0 down   esp_wifi_stop
  *
  * Scan results are the beacons and probe responses themselves: the library
@@ -24,8 +27,32 @@
  * seen as a frame is reported with information elements synthesised from the
  * record; "cfg synth 1" in /proc/s31radio forces that path for every BSS.
  *
- * Not implemented, on purpose: connect and disconnect return -EOPNOTSUPP
- * (stage 4), frames given to wlan0 are dropped, nothing is received.
+ * Connection (stage 4). Open networks only: a request with privacy, a
+ * cipher, a key management suite or a key gets -EOPNOTSUPP. The library does
+ * the search, authentication and association by itself and answers with
+ * WIFI_EVENT_STA_CONNECTED or WIFI_EVENT_STA_DISCONNECTED (one attempt, one
+ * event), which become cfg80211_connect_bss(), cfg80211_connect_timeout(),
+ * cfg80211_connect_result() or cfg80211_disconnected(); the reason code
+ * mapping is in s31c_connect_failed() and s31c_reason(). The carrier follows
+ * the connection.
+ *
+ * Joining is locked by default ("cfg join 1" in /proc/s31radio unlocks it):
+ * while locked, .connect only accepts names that start with "s31-no-such"
+ * and the payload refuses the library's step from "access point found" to
+ * authentication, so nothing beyond the probe requests of the search is sent.
+ *
+ * Data path (stage 4), the functions ESP-IDF's esp_netif glue uses
+ * (components/esp_wifi/src/wifi_netif.c): ndo_start_xmit queues the frame
+ * for the data thread s31r/data (a radio task on the radio CPU), which calls
+ * esp_wifi_internal_tx(); the library copies the frame. Received frames come
+ * through the callback registered with esp_wifi_internal_reg_rxcb() in the
+ * library's Wi-Fi task; the frame is copied into an skb, the library's buffer
+ * goes back with esp_wifi_internal_free_rx_buffer() (in the payload glue) and
+ * the skb goes to netif_rx(), through the data thread when the callback runs
+ * with interrupts off. Both directions are Ethernet frames.
+ * "cfg txforce 1" (carrier on, frames go to the library although not
+ * associated) and "cfg rxinject N" (N synthetic ARP requests into the receive
+ * function) exist to exercise the path without a network.
  *
  * Contexts and locking
  *
@@ -40,6 +67,14 @@
  *   Frames arrive in the library's Wi-Fi task and are only copied into a list
  *   (spinlock, atomic allocation); the command thread gives them to cfg80211
  *   when the scan has ended.
+ *   Station events are copied into a small ring in the Wi-Fi task and handled
+ *   by the command thread before the next command; connect and disconnect
+ *   are commands nobody waits for. The connection state (state, lib_active)
+ *   belongs to the command thread alone. An event that arrives while a scan
+ *   command runs waits for its end.
+ *   esp_wifi_internal_tx() is called without s31r_lock (ESP-IDF calls it from
+ *   the lwIP task while other tasks use the API), under tx_mutex, which the
+ *   stop command takes to keep the data thread out of the library.
  *   Abort (abort_scan, or ndo_stop while a scan runs or is queued) sets a bit
  *   and wakes the command thread, which calls esp_wifi_scan_stop(), collects
  *   what was found and reports the scan as aborted before the stop command
@@ -50,6 +85,8 @@
 
 #include <linux/completion.h>
 #include <linux/etherdevice.h>
+#include <linux/if_arp.h>
+#include <linux/if_vlan.h>
 #include <linux/ieee80211.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
@@ -59,6 +96,7 @@
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/platform_device.h>
+#include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
@@ -75,15 +113,37 @@
 #define S31C_STYPE_PRESP	5
 #define S31C_STYPE_BEACON	8
 
-enum { S31C_OPEN, S31C_STOP, S31C_SCAN };
+#define S31C_CONNECT_TIMEOUT	(20 * HZ)	/* no event from the library */
+#define S31C_DISC_WAIT		(3 * HZ)	/* for the event after esp_wifi_disconnect */
+#define S31C_TXQ_MAX		32
+#define S31C_MAX_ETH		(ETH_FRAME_LEN + VLAN_HLEN)
+#define S31C_NR_EV		8
+#define S31C_ESP_ERR_NO_MEM	0x101
+#define S31C_TEST_SSID		"s31-no-such"
+
+enum { S31C_OPEN, S31C_STOP, S31C_SCAN, S31C_CONNECT, S31C_DISCONNECT,
+       S31C_EVENTS, S31C_WATCHDOG };
 enum { S31C_F_ABORT };
+enum { S31C_IDLE, S31C_CONNECTING, S31C_CONNECTED };
 
 struct s31c_cmd {
 	struct list_head node;
 	int type;
 	int ret;
 	bool done, abandoned;
+	bool nowait;			/* nobody waits: the thread frees it */
+	u16 reason;			/* disconnect */
+	struct s31w_conn_req conn;	/* connect */
 	struct completion comp;
+};
+
+struct s31c_sta_ev {
+	u8 connected;
+	u8 bssid[ETH_ALEN];
+	u8 channel;
+	u8 reason;
+	s8 rssi;
+	u16 aid;
 };
 
 struct s31c_frame {
@@ -104,11 +164,12 @@ struct s31c {
 	struct wireless_dev wdev;
 	struct task_struct *thread;
 
-	spinlock_t lock;		/* cmds, scan_req, cmd done/abandoned */
+	spinlock_t lock;		/* cmds, scan_req, cmd done/abandoned, conn_queued */
 	struct list_head cmds;
 	wait_queue_head_t wq;
 	struct cfg80211_scan_request *scan_req;
 	struct s31c_cmd scan_cmd;
+	unsigned int conn_queued;	/* connect commands not yet carried out */
 	unsigned long flags;
 	bool up;
 
@@ -118,10 +179,39 @@ struct s31c {
 	bool collecting;
 	unsigned int rx_beacon, rx_presp, rx_type8, rx_weaker, rx_dropped, rx_atomic;
 
+	/* Station connection. state .. conn_deadline belong to the command thread. */
+	int state;
+	bool lib_active;		/* the library is connecting or connected */
+	bool local_disc;		/* a disconnect request is being carried out */
+	u16 local_reason;
+	struct s31w_conn_req conn;
+	ktime_t conn_t0;
+	unsigned long conn_deadline;
+	spinlock_t ev_lock;		/* ev, ev_head, ev_tail, ev_lost */
+	struct s31c_sta_ev ev[S31C_NR_EV];
+	unsigned int ev_head, ev_tail, ev_lost;
+
+	/* Data path. */
+	bool connected;			/* frames may pass; read without a lock */
+	bool tx_force;			/* test: pass frames to the library unassociated */
+	bool join_ok;			/* "cfg join 1": any open network may be joined */
+	bool tx_ok;			/* library started; under tx_mutex */
+	struct mutex tx_mutex;		/* a call of esp_wifi_internal_tx */
+	struct sk_buff_head txq, rxq;
+	wait_queue_head_t data_wq;
+	struct task_struct *data_thread;
+
 	bool synth_only, verbose;
 	/* totals since boot */
 	unsigned long opens, stops, scans, scans_ok, scans_aborted, scans_failed;
 	unsigned long bss_frames, bss_synth, frames_total, tx_dropped;
+	unsigned long connects, conn_ok, conn_failed, conn_cancelled, conn_unsupported;
+	unsigned long conn_locked, conn_watchdog, disconnects, disc_reported;
+	unsigned long ev_conn, ev_disc, ev_stale, conn_frames;
+	unsigned int last_reason;
+	unsigned long tx_queued, tx_sent, tx_err, tx_nomem, tx_stops, tx_purged;
+	int tx_last_err;
+	unsigned long rx_frames, rx_deferred, rx_not_connected, rx_bad, rx_nomem, rx_injected;
 };
 
 static struct s31c *s31c;
@@ -565,7 +655,9 @@ static void s31c_do_scan(struct s31c *c)
 	c->scans++;
 	if (!req)
 		return;
-	if (!s31r_wifi_started || test_bit(S31C_F_ABORT, &c->flags)) {
+	/* The library refuses a scan while it connects, and the frame list is in use. */
+	if (!s31r_wifi_started || test_bit(S31C_F_ABORT, &c->flags) ||
+	    c->state == S31C_CONNECTING) {
 		c->scans_aborted++;
 		s31c_scan_finish(c, true);
 		return;
@@ -716,6 +808,443 @@ static void s31c_do_scan(struct s31c *c)
 	s31c_scan_finish(c, aborted);
 }
 
+/* ------------------------------------------- station connection (stage 4) */
+
+static bool s31c_ev_pending(struct s31c *c)
+{
+	return READ_ONCE(c->ev_head) != READ_ONCE(c->ev_tail);
+}
+
+/* From the library's Wi-Fi task, through the payload's event hook. */
+static void s31c_sta_event(u32 connected, const u8 *bssid, u32 channel, u32 reason,
+			   int rssi, u32 aid)
+{
+	struct s31c *c = s31c;
+	struct s31c_sta_ev *ev;
+	unsigned long flags;
+
+	if (!c)
+		return;
+	spin_lock_irqsave(&c->ev_lock, flags);
+	if (c->ev_head - c->ev_tail >= S31C_NR_EV) {
+		c->ev_lost++;
+	} else {
+		ev = &c->ev[c->ev_head % S31C_NR_EV];
+		ev->connected = connected;
+		ether_addr_copy(ev->bssid, bssid);
+		ev->channel = channel;
+		ev->reason = reason;
+		ev->rssi = rssi;
+		ev->aid = aid;
+		WRITE_ONCE(c->ev_head, c->ev_head + 1);
+	}
+	spin_unlock_irqrestore(&c->ev_lock, flags);
+	wake_up(&c->wq);
+}
+
+static bool s31c_ev_get(struct s31c *c, struct s31c_sta_ev *ev)
+{
+	unsigned long flags;
+	bool got = false;
+
+	spin_lock_irqsave(&c->ev_lock, flags);
+	if (c->ev_head != c->ev_tail) {
+		*ev = c->ev[c->ev_tail % S31C_NR_EV];
+		WRITE_ONCE(c->ev_tail, c->ev_tail + 1);
+		got = true;
+	}
+	spin_unlock_irqrestore(&c->ev_lock, flags);
+	return got;
+}
+
+/*
+ * End the frame collection of a connection attempt. What the library heard
+ * while it looked for the network goes to cfg80211, so that the BSS it
+ * connected to is known there.
+ */
+static int s31c_conn_frames(struct s31c *c, bool inform)
+{
+	struct s31c_scan_stat st = { };
+	struct s31c_frame *f, *tmp;
+	unsigned long flags;
+	LIST_HEAD(frames);
+	bool was;
+	int n = 0;
+
+	spin_lock_irqsave(&c->frame_lock, flags);
+	was = c->collecting;
+	c->collecting = false;
+	list_splice_init(&c->frames, &frames);
+	c->nframes = 0;
+	spin_unlock_irqrestore(&c->frame_lock, flags);
+	if (was && s31r_wifi_started)
+		s31w_scan_end();
+	list_for_each_entry_safe(f, tmp, &frames, node) {
+		n++;
+		if (inform)
+			s31c_inform_frame(c, f, &st);
+		kfree(f);
+	}
+	c->conn_frames += n;
+	c->frames_total += n;
+	return n;
+}
+
+/* Carrier off, nothing more goes to or comes from the library. */
+static void s31c_link_down(struct s31c *c)
+{
+	struct sk_buff *skb;
+
+	WRITE_ONCE(c->connected, false);
+	if (!c->tx_force)
+		netif_carrier_off(c->ndev);
+	while ((skb = skb_dequeue(&c->txq)) != NULL) {
+		c->tx_purged++;
+		c->ndev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+	}
+	netif_wake_queue(c->ndev);
+}
+
+static const char *s31c_reason_name(unsigned int reason)
+{
+	switch (reason) {
+	case 2:		return "AUTH_EXPIRE";
+	case 3:		return "AUTH_LEAVE";
+	case 4:		return "DISASSOC_DUE_TO_INACTIVITY";
+	case 5:		return "ASSOC_TOOMANY";
+	case 8:		return "ASSOC_LEAVE";
+	case 15:	return "4WAY_HANDSHAKE_TIMEOUT";
+	case 200:	return "BEACON_TIMEOUT";
+	case 201:	return "NO_AP_FOUND";
+	case 202:	return "AUTH_FAIL";
+	case 203:	return "ASSOC_FAIL";
+	case 204:	return "HANDSHAKE_TIMEOUT";
+	case 205:	return "CONNECTION_FAIL";
+	case 206:	return "AP_TSF_RESET";
+	case 207:	return "ROAMING";
+	case 208:	return "ASSOC_COMEBACK_TIME_TOO_LONG";
+	case 209:	return "SA_QUERY_TIMEOUT";
+	case 210:	return "NO_AP_FOUND_W_COMPATIBLE_SECURITY";
+	case 211:	return "NO_AP_FOUND_IN_AUTHMODE_THRESHOLD";
+	case 212:	return "NO_AP_FOUND_IN_RSSI_THRESHOLD";
+	}
+	return reason < 200 ? "802.11 reason code" : "?";
+}
+
+/*
+ * A connection attempt ended without an association: wifi_err_reason_t of
+ * WIFI_EVENT_STA_DISCONNECTED to what cfg80211 can say.
+ *
+ *   201, 210, 211, 212 (no access point, or none that fits)
+ *                           connect timeout, NL80211_TIMEOUT_SCAN
+ *   2 (authentication expired)  connect timeout, NL80211_TIMEOUT_AUTH
+ *   4 (association expired)     connect timeout, NL80211_TIMEOUT_ASSOC
+ *   5 (too many stations)       status 17, AP unable to handle new stations
+ *   everything else             status 1, unspecified failure
+ *
+ * The reason code itself is not a status code and cannot be passed on; it is
+ * in the kernel log line.
+ */
+static const char *s31c_connect_failed(struct s31c *c, const u8 *bssid, unsigned int reason)
+{
+	const u8 *addr = bssid && is_valid_ether_addr(bssid) ? bssid : NULL;
+
+	switch (reason) {
+	case 201:
+	case 210:
+	case 211:
+	case 212:
+		cfg80211_connect_timeout(c->ndev, addr, NULL, 0, GFP_KERNEL,
+					 NL80211_TIMEOUT_SCAN);
+		return "connect timeout, NL80211_TIMEOUT_SCAN";
+	case 2:
+		cfg80211_connect_timeout(c->ndev, addr, NULL, 0, GFP_KERNEL,
+					 NL80211_TIMEOUT_AUTH);
+		return "connect timeout, NL80211_TIMEOUT_AUTH";
+	case 4:
+		cfg80211_connect_timeout(c->ndev, addr, NULL, 0, GFP_KERNEL,
+					 NL80211_TIMEOUT_ASSOC);
+		return "connect timeout, NL80211_TIMEOUT_ASSOC";
+	case 5:
+		cfg80211_connect_result(c->ndev, addr, NULL, 0, NULL, 0,
+					WLAN_STATUS_AP_UNABLE_TO_HANDLE_NEW_STA, GFP_KERNEL);
+		return "status 17";
+	}
+	cfg80211_connect_result(c->ndev, addr, NULL, 0, NULL, 0,
+				WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+	return "status 1";
+}
+
+/*
+ * The association ended: wifi_err_reason_t to an 802.11 reason code. Values
+ * below 200 are 802.11 reason codes already; 200 and up are ESP-IDF's own
+ * and mean that the station gave up by itself.
+ */
+static u16 s31c_reason(unsigned int reason, bool *local)
+{
+	*local = reason >= 200;
+	if (reason < 200)
+		return reason ? reason : WLAN_REASON_UNSPECIFIED;
+	if (reason == 200)	/* beacon timeout */
+		return WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY;
+	return WLAN_REASON_UNSPECIFIED;
+}
+
+static void s31c_on_connected(struct s31c *c, const struct s31c_sta_ev *ev)
+{
+	struct s31c_scan_stat st = { };
+	struct cfg80211_bss *bss;
+	struct s31w_rec rec;
+	const char *src = "the search";
+	int r, n;
+
+	c->ev_conn++;
+	if (c->state != S31C_CONNECTING) {
+		/* Nobody asked for this association (any more): end it. */
+		c->ev_stale++;
+		c->lib_active = true;
+		pr_warn("connected event in state %d, disconnecting\n", c->state);
+		s31w_disconnect();
+		return;
+	}
+	n = s31c_conn_frames(c, true);
+	r = s31w_rx_enable(1);
+	if (r)
+		pr_warn("esp_wifi_internal_reg_rxcb failed, 0x%x\n", r);
+
+	/* cfg80211 must know the BSS before it is told about the connection. */
+	bss = cfg80211_get_bss(c->wiphy, NULL, ev->bssid, c->conn.ssid, c->conn.ssid_len,
+			       IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+	if (!bss) {
+		r = s31w_ap_info(&rec);
+		if (!r) {
+			s31c_inform_record(c, &rec, &st);
+			src = "the station's access point record (synthesised)";
+		}
+		bss = cfg80211_get_bss(c->wiphy, NULL, ev->bssid, c->conn.ssid,
+				       c->conn.ssid_len, IEEE80211_BSS_TYPE_ESS,
+				       IEEE80211_PRIVACY_ANY);
+	}
+	if (!bss) {
+		pr_err("connected, but the BSS cannot be described to cfg80211 (ap info 0x%x): disconnecting\n",
+		       r);
+		c->state = S31C_IDLE;
+		c->conn_failed++;
+		s31w_disconnect();
+		cfg80211_connect_result(c->ndev, ev->bssid, NULL, 0, NULL, 0,
+					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+		return;
+	}
+	/* Takes over the reference to bss. */
+	cfg80211_connect_bss(c->ndev, ev->bssid, bss, NULL, 0, NULL, 0, WLAN_STATUS_SUCCESS,
+			     GFP_KERNEL, NL80211_TIMEOUT_UNSPECIFIED);
+	c->state = S31C_CONNECTED;
+	c->conn_ok++;
+	WRITE_ONCE(c->connected, true);
+	netif_carrier_on(c->ndev);
+	netif_wake_queue(c->ndev);
+	pr_info("connected after %lld ms: channel %u, association id %u, %d frames heard, bss from %s\n",
+		ktime_ms_delta(ktime_get(), c->conn_t0), ev->channel, ev->aid, n, src);
+}
+
+static void s31c_on_disconnected(struct s31c *c, const struct s31c_sta_ev *ev)
+{
+	const char *how;
+	u32 hook[2];
+	bool local;
+	u16 reason;
+	int n;
+
+	c->ev_disc++;
+	c->last_reason = ev->reason;
+	c->lib_active = false;
+	switch (c->state) {
+	case S31C_CONNECTING:
+		n = s31c_conn_frames(c, true);
+		c->state = S31C_IDLE;
+		c->conn_failed++;
+		how = s31c_connect_failed(c, ev->bssid, ev->reason);
+		s31w_conn_stat(hook);
+		pr_info("connect failed after %lld ms: reason %u (%s), reported to cfg80211 as %s; %d frames heard; wpa_sta_connect hook calls %u, refused %u\n",
+			ktime_ms_delta(ktime_get(), c->conn_t0), ev->reason,
+			s31c_reason_name(ev->reason), how, n, hook[0], hook[1]);
+		break;
+	case S31C_CONNECTED:
+		s31c_link_down(c);
+		c->state = S31C_IDLE;
+		reason = s31c_reason(ev->reason, &local);
+		if (c->local_disc) {
+			reason = c->local_reason;
+			local = true;
+		}
+		c->disc_reported++;
+		cfg80211_disconnected(c->ndev, reason, NULL, 0, local, GFP_KERNEL);
+		pr_info("disconnected: reason %u (%s), signal %d dBm, reported to cfg80211 as reason %u, %s\n",
+			ev->reason, s31c_reason_name(ev->reason), ev->rssi, reason,
+			local ? "locally generated" : "from the access point");
+		break;
+	default:
+		c->ev_stale++;
+		pr_info("disconnected event with no connection (reason %u, %s): ignored\n",
+			ev->reason, s31c_reason_name(ev->reason));
+		break;
+	}
+}
+
+static void s31c_do_events(struct s31c *c)
+{
+	struct s31c_sta_ev ev;
+
+	while (s31c_ev_get(c, &ev)) {
+		if (ev.connected)
+			s31c_on_connected(c, &ev);
+		else
+			s31c_on_disconnected(c, &ev);
+	}
+}
+
+/* Tell the library to stop connecting or to leave, and take its event. */
+static void s31c_lib_disconnect(struct s31c *c)
+{
+	int r = s31w_disconnect();
+
+	if (r)
+		pr_info("esp_wifi_disconnect failed, 0x%x\n", r);
+	if (c->lib_active && !r)
+		wait_event_timeout(c->wq, s31c_ev_pending(c), S31C_DISC_WAIT);
+	s31c_do_events(c);
+	c->lib_active = false;
+}
+
+static void s31c_do_connect(struct s31c *c, struct s31c_cmd *cmd)
+{
+	unsigned long flags;
+	int r;
+
+	c->connects++;
+	s31c_do_events(c);
+	if (c->lib_active || c->state != S31C_IDLE) {
+		/* Cannot happen through cfg80211; never start a second attempt on top. */
+		pr_warn("connect in state %d, library %s: ending that first\n", c->state,
+			c->lib_active ? "active" : "idle");
+		if (c->state == S31C_CONNECTING) {
+			s31c_conn_frames(c, false);
+			c->state = S31C_IDLE;
+		}
+		s31c_lib_disconnect(c);
+	}
+	if (!s31r_wifi_started || c->state != S31C_IDLE) {
+		c->conn_failed++;
+		cfg80211_connect_result(c->ndev, NULL, NULL, 0, NULL, 0,
+					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+		return;
+	}
+
+	c->conn = cmd->conn;
+	c->conn.frames = !c->synth_only;
+	c->local_disc = false;
+	spin_lock_irqsave(&c->frame_lock, flags);
+	c->rx_beacon = c->rx_presp = c->rx_type8 = 0;
+	c->rx_weaker = c->rx_dropped = c->rx_atomic = 0;
+	c->collecting = c->conn.frames;
+	spin_unlock_irqrestore(&c->frame_lock, flags);
+
+	c->state = S31C_CONNECTING;
+	c->conn_t0 = ktime_get();
+	c->conn_deadline = jiffies + S31C_CONNECT_TIMEOUT;
+	r = s31w_connect(&c->conn);
+	if (r) {
+		pr_info("connect: the library refused, 0x%x\n", r);
+		s31c_conn_frames(c, false);
+		c->state = S31C_IDLE;
+		c->conn_failed++;
+		cfg80211_connect_result(c->ndev, NULL, NULL, 0, NULL, 0,
+					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+		return;
+	}
+	c->lib_active = true;
+	if (c->verbose)
+		pr_info("connect: started, ssid_len %u, bssid %s, channel hint %u, join %s\n",
+			c->conn.ssid_len, c->conn.bssid_set ? "given" : "any", c->conn.channel,
+			c->conn.join ? "allowed" : "locked");
+}
+
+static void s31c_do_disconnect(struct s31c *c, struct s31c_cmd *cmd)
+{
+	c->disconnects++;
+	s31c_do_events(c);
+	if (c->state == S31C_CONNECTING) {
+		/* cfg80211 has given the attempt up by itself: nothing to report. */
+		s31c_conn_frames(c, false);
+		c->state = S31C_IDLE;
+		c->conn_cancelled++;
+	} else if (c->state == S31C_CONNECTED) {
+		c->local_disc = true;
+		c->local_reason = cmd->reason;
+	}
+	if (c->lib_active)
+		s31c_lib_disconnect(c);
+	if (c->state == S31C_CONNECTED) {
+		/* The library sent no event. */
+		s31c_link_down(c);
+		c->state = S31C_IDLE;
+		c->disc_reported++;
+		cfg80211_disconnected(c->ndev, cmd->reason, NULL, 0, true, GFP_KERNEL);
+		pr_warn("disconnect: no event from the library, reported anyway\n");
+	}
+	c->local_disc = false;
+}
+
+/* No event for S31C_CONNECT_TIMEOUT after esp_wifi_connect(). */
+static void s31c_do_watchdog(struct s31c *c)
+{
+	s31c_do_events(c);
+	if (c->state != S31C_CONNECTING)
+		return;
+	c->conn_watchdog++;
+	pr_warn("connect: no event from the library within %d s, giving up\n",
+		S31C_CONNECT_TIMEOUT / HZ);
+	s31c_conn_frames(c, false);
+	c->state = S31C_IDLE;
+	s31c_lib_disconnect(c);
+	cfg80211_connect_timeout(c->ndev, NULL, NULL, 0, GFP_KERNEL,
+				 NL80211_TIMEOUT_UNSPECIFIED);
+}
+
+/* Interface down: the library stops, whatever state the connection is in. */
+static int s31c_do_stop(struct s31c *c)
+{
+	int ret;
+
+	c->stops++;
+	s31c_link_down(c);
+	mutex_lock(&c->tx_mutex);
+	c->tx_ok = false;
+	mutex_unlock(&c->tx_mutex);
+	WRITE_ONCE(c->tx_force, false);
+	netif_carrier_off(c->ndev);
+	if (c->state == S31C_CONNECTING)
+		s31c_conn_frames(c, false);
+	if (c->lib_active)
+		s31c_lib_disconnect(c);
+	ret = s31r_wifi_down();
+	s31c_do_events(c);
+	/* cfg80211 disconnects before it closes the interface; in case it did not: */
+	if (c->state == S31C_CONNECTED) {
+		c->disc_reported++;
+		cfg80211_disconnected(c->ndev, WLAN_REASON_DEAUTH_LEAVING, NULL, 0, true,
+				      GFP_KERNEL);
+	} else if (c->state == S31C_CONNECTING) {
+		c->conn_failed++;
+		cfg80211_connect_result(c->ndev, NULL, NULL, 0, NULL, 0,
+					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+	}
+	c->state = S31C_IDLE;
+	c->lib_active = false;
+	return ret;
+}
+
 static void s31c_do_open(struct s31c *c, struct s31c_cmd *cmd)
 {
 	u8 mac[ETH_ALEN] = { }, cc[6] = { };
@@ -725,6 +1254,9 @@ static void s31c_do_open(struct s31c *c, struct s31c_cmd *cmd)
 	cmd->ret = s31r_wifi_up();
 	if (cmd->ret)
 		return;
+	mutex_lock(&c->tx_mutex);
+	c->tx_ok = true;
+	mutex_unlock(&c->tx_mutex);
 	/* The address wlan0 got from eFuse must be the one the library uses. */
 	r = s31w_get_mac(mac);
 	pr_info("open: esp_wifi_get_mac %d, station address %s wlan0's\n", r,
@@ -739,17 +1271,34 @@ static long s31c_exec(void *arg)
 {
 	struct s31c_cmd *cmd = arg;
 	struct s31c *c = s31c;
+	unsigned long flags;
 
 	switch (cmd->type) {
 	case S31C_OPEN:
 		s31c_do_open(c, cmd);
 		break;
 	case S31C_STOP:
-		c->stops++;
-		cmd->ret = s31r_wifi_down();
+		cmd->ret = s31c_do_stop(c);
 		break;
 	case S31C_SCAN:
+		s31c_do_events(c);
 		s31c_do_scan(c);
+		break;
+	case S31C_CONNECT:
+		s31c_do_connect(c, cmd);
+		/* From here on c->state says whether an attempt runs. */
+		spin_lock_irqsave(&c->lock, flags);
+		c->conn_queued--;
+		spin_unlock_irqrestore(&c->lock, flags);
+		break;
+	case S31C_DISCONNECT:
+		s31c_do_disconnect(c, cmd);
+		break;
+	case S31C_EVENTS:
+		s31c_do_events(c);
+		break;
+	case S31C_WATCHDOG:
+		s31c_do_watchdog(c);
 		break;
 	}
 	return 0;
@@ -764,7 +1313,22 @@ static int s31c_thread(void *arg)
 	int ret;
 
 	for (;;) {
-		wait_event_idle(c->wq, !list_empty_careful(&c->cmds));
+		struct s31c_cmd internal = { .type = -1 };
+
+		wait_event_idle_timeout(c->wq, !list_empty_careful(&c->cmds) ||
+					s31c_ev_pending(c),
+					c->state == S31C_CONNECTING ? HZ : MAX_SCHEDULE_TIMEOUT);
+		/* Station events first, so that commands see the state they belong to. */
+		if (s31c_ev_pending(c))
+			internal.type = S31C_EVENTS;
+		else if (c->state == S31C_CONNECTING && time_after(jiffies, c->conn_deadline))
+			internal.type = S31C_WATCHDOG;
+		if (internal.type >= 0) {
+			mutex_lock(&s31r_lock);
+			s31k_run(s31c_exec, &internal, NULL);
+			mutex_unlock(&s31r_lock);
+			continue;
+		}
 		spin_lock_irqsave(&c->lock, flags);
 		cmd = list_first_entry_or_null(&c->cmds, struct s31c_cmd, node);
 		if (cmd)
@@ -781,6 +1345,10 @@ static int s31c_thread(void *arg)
 			/* Nothing waits for it; never leave cfg80211 without an answer. */
 			if (ret)
 				s31c_scan_finish(c, true);
+			continue;
+		}
+		if (cmd->nowait) {
+			kfree(cmd);
 			continue;
 		}
 		if (ret)
@@ -849,7 +1417,12 @@ static int s31c_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request)
 	if (!c->up)
 		return -ENETDOWN;
 	spin_lock_irqsave(&c->lock, flags);
-	if (c->scan_req) {
+	/*
+	 * The library does not scan while it connects. Refusing here is kinder
+	 * than accepting and aborting at once: "iw scan" misses an abort that
+	 * comes within a few milliseconds and then waits for ever.
+	 */
+	if (c->scan_req || c->conn_queued || READ_ONCE(c->state) == S31C_CONNECTING) {
 		spin_unlock_irqrestore(&c->lock, flags);
 		return -EBUSY;
 	}
@@ -870,16 +1443,78 @@ static void s31c_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
 	s31k_event_kick();
 }
 
-/* Stage 4 will fill these in. */
+/*
+ * Open networks only. cfg80211 gets the answer later, from the command
+ * thread: cfg80211_connect_bss(), cfg80211_connect_timeout() or
+ * cfg80211_connect_result().
+ */
 static int s31c_connect(struct wiphy *wiphy, struct net_device *dev,
 			struct cfg80211_connect_params *sme)
 {
-	return -EOPNOTSUPP;
+	struct s31c *c = wiphy_priv(wiphy);
+	struct ieee80211_channel *chan = sme->channel ? sme->channel : sme->channel_hint;
+	struct s31c_cmd *cmd;
+	unsigned long flags;
+
+	if (!c->up)
+		return -ENETDOWN;
+	if (!sme->ssid || !sme->ssid_len || sme->ssid_len > IEEE80211_MAX_SSID_LEN)
+		return -EINVAL;
+	if (sme->privacy || sme->crypto.wpa_versions || sme->crypto.n_ciphers_pairwise ||
+	    sme->crypto.cipher_group || sme->crypto.n_akm_suites || sme->crypto.psk ||
+	    sme->crypto.sae_pwd || sme->key_len || sme->mfp == NL80211_MFP_REQUIRED ||
+	    (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
+	     sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC)) {
+		c->conn_unsupported++;
+		return -EOPNOTSUPP;
+	}
+	if (!c->join_ok && (sme->ssid_len < strlen(S31C_TEST_SSID) ||
+			    memcmp(sme->ssid, S31C_TEST_SSID, strlen(S31C_TEST_SSID)))) {
+		c->conn_locked++;
+		pr_info("connect refused: joining is locked (\"cfg join 1\" in /proc/s31radio unlocks it)\n");
+		return -EPERM;
+	}
+
+	cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+	cmd->type = S31C_CONNECT;
+	cmd->nowait = true;
+	memcpy(cmd->conn.ssid, sme->ssid, sme->ssid_len);
+	cmd->conn.ssid_len = sme->ssid_len;
+	if (sme->bssid) {
+		cmd->conn.bssid_set = 1;
+		ether_addr_copy(cmd->conn.bssid, sme->bssid);
+	}
+	if (chan && chan->band == NL80211_BAND_2GHZ)
+		cmd->conn.channel = chan->hw_value;
+	cmd->conn.join = c->join_ok;
+	spin_lock_irqsave(&c->lock, flags);
+	c->conn_queued++;
+	list_add_tail(&cmd->node, &c->cmds);
+	spin_unlock_irqrestore(&c->lock, flags);
+	wake_up(&c->wq);
+	return 0;
 }
 
+/*
+ * Also called by cfg80211 for a connection attempt that is still running,
+ * and before the interface goes down. The command thread reports the end of
+ * an association with cfg80211_disconnected().
+ */
 static int s31c_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reason_code)
 {
-	return -EOPNOTSUPP;
+	struct s31c *c = wiphy_priv(wiphy);
+	struct s31c_cmd *cmd;
+
+	cmd = kzalloc(sizeof(*cmd), GFP_KERNEL);
+	if (!cmd)
+		return -ENOMEM;
+	cmd->type = S31C_DISCONNECT;
+	cmd->nowait = true;
+	cmd->reason = reason_code;
+	s31c_queue(c, cmd);
+	return 0;
 }
 
 static const struct cfg80211_ops s31c_ops = {
@@ -919,15 +1554,177 @@ static int s31c_ndo_stop(struct net_device *dev)
 	return 0;
 }
 
-/* No data path yet (stage 4): the frame is dropped. */
+/* ---------------------------------------------------- data path (stage 4) */
+
+/*
+ * Called with the netdev transmit lock. The library call may sleep and must
+ * run in a radio task, so the frame only goes on a queue.
+ */
 static netdev_tx_t s31c_ndo_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct s31c *c = wiphy_priv(dev->ieee80211_ptr->wiphy);
 
-	c->tx_dropped++;
-	dev->stats.tx_dropped++;
-	dev_kfree_skb_any(skb);
+	if ((!READ_ONCE(c->connected) && !READ_ONCE(c->tx_force)) ||
+	    skb->len < ETH_HLEN || skb->len > S31C_MAX_ETH || skb_linearize(skb)) {
+		c->tx_dropped++;
+		dev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	skb_queue_tail(&c->txq, skb);
+	c->tx_queued++;
+	if (skb_queue_len(&c->txq) >= S31C_TXQ_MAX) {
+		netif_stop_queue(dev);
+		c->tx_stops++;
+		/* The data thread may have emptied the queue in between. */
+		if (skb_queue_len(&c->txq) < S31C_TXQ_MAX / 2)
+			netif_wake_queue(dev);
+	}
+	wake_up(&c->data_wq);
 	return NETDEV_TX_OK;
+}
+
+static void s31c_tx_one(struct s31c *c, struct sk_buff *skb)
+{
+	int r = -ENOTCONN, tries = 0;
+
+	mutex_lock(&c->tx_mutex);
+	if (c->tx_ok && (READ_ONCE(c->connected) || READ_ONCE(c->tx_force))) {
+		for (;;) {
+			r = s31w_tx(skb->data, skb->len);
+			/* No transmit buffer free: ESP-IDF's lwIP glue drops; try a little longer. */
+			if (r != S31C_ESP_ERR_NO_MEM || ++tries > 3)
+				break;
+			c->tx_nomem++;
+			schedule_timeout_uninterruptible(1);
+		}
+	}
+	mutex_unlock(&c->tx_mutex);
+	if (!r) {
+		c->tx_sent++;
+		c->ndev->stats.tx_packets++;
+		c->ndev->stats.tx_bytes += skb->len;
+		dev_consume_skb_any(skb);
+		return;
+	}
+	if (c->tx_last_err != r || c->verbose)
+		pr_info("tx: frame of %u bytes not sent, %s 0x%x\n", skb->len,
+			r < 0 ? "not ready" : "esp_wifi_internal_tx", r < 0 ? -r : r);
+	c->tx_last_err = r;
+	c->tx_err++;
+	c->ndev->stats.tx_errors++;
+	dev_kfree_skb_any(skb);
+}
+
+/* A radio task for good: transmits, and delivers frames received with interrupts off. */
+static long s31c_data_loop(void *arg)
+{
+	struct s31c *c = arg;
+	struct sk_buff *skb;
+
+	for (;;) {
+		wait_event_idle(c->data_wq, !skb_queue_empty(&c->txq) ||
+				!skb_queue_empty(&c->rxq));
+		while ((skb = skb_dequeue(&c->rxq)) != NULL)
+			netif_rx(skb);
+		skb = skb_dequeue(&c->txq);
+		if (!skb)
+			continue;
+		if (netif_queue_stopped(c->ndev) && skb_queue_len(&c->txq) < S31C_TXQ_MAX / 2)
+			netif_wake_queue(c->ndev);
+		s31c_tx_one(c, skb);
+		cond_resched();
+	}
+	return 0;
+}
+
+static int s31c_data_thread(void *arg)
+{
+	int ret = s31k_run(s31c_data_loop, arg, NULL);
+
+	pr_err("data thread could not start (%d)\n", ret);
+	return ret;
+}
+
+/* One received Ethernet frame; the caller keeps its buffer. */
+static void s31c_rx_frame(struct s31c *c, const u8 *frame, u32 len, bool defer)
+{
+	struct sk_buff *skb;
+
+	if (len < ETH_HLEN || len > S31C_MAX_ETH) {
+		c->rx_bad++;
+		c->ndev->stats.rx_length_errors++;
+		return;
+	}
+	skb = netdev_alloc_skb_ip_align(c->ndev, len);
+	if (!skb) {
+		c->rx_nomem++;
+		c->ndev->stats.rx_dropped++;
+		return;
+	}
+	skb_put_data(skb, frame, len);
+	skb->protocol = eth_type_trans(skb, c->ndev);
+	c->rx_frames++;
+	c->ndev->stats.rx_packets++;
+	c->ndev->stats.rx_bytes += len;
+	if (defer) {
+		/* netif_rx() must not run with interrupts off in a task. */
+		c->rx_deferred++;
+		skb_queue_tail(&c->rxq, skb);
+		wake_up(&c->data_wq);
+	} else {
+		netif_rx(skb);
+	}
+}
+
+/* The library's receive callback (Wi-Fi task), through the payload. */
+static void s31c_sta_rx(const u8 *frame, u32 len)
+{
+	struct s31c *c = s31c;
+
+	if (!c)
+		return;
+	if (!READ_ONCE(c->connected)) {
+		c->rx_not_connected++;
+		return;
+	}
+	s31c_rx_frame(c, frame, len, in_interrupt() || irqs_disabled());
+}
+
+/*
+ * Test: n ARP requests "who has 192.0.2.2, tell 192.0.2.1" from a made-up
+ * station, into the receive function, alternating between the direct and
+ * the deferred way to the stack. With 192.0.2.2 on wlan0 the stack answers
+ * each one, which comes back through ndo_start_xmit.
+ */
+static void s31c_rx_inject(struct s31c *c, int n)
+{
+	static const u8 peer[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+	u8 f[ETH_HLEN + 28] = { };
+	unsigned long flags;
+	int i;
+
+	eth_broadcast_addr(f);
+	ether_addr_copy(f + ETH_ALEN, peer);
+	put_unaligned_be16(ETH_P_ARP, f + 12);
+	put_unaligned_be16(ARPHRD_ETHER, f + 14);
+	put_unaligned_be16(ETH_P_IP, f + 16);
+	f[18] = ETH_ALEN;
+	f[19] = 4;
+	put_unaligned_be16(ARPOP_REQUEST, f + 20);
+	ether_addr_copy(f + 22, peer);
+	put_unaligned_be32(0xc0000201, f + 28);		/* 192.0.2.1 */
+	put_unaligned_be32(0xc0000202, f + 38);		/* 192.0.2.2 */
+	for (i = 0; i < n; i++) {
+		c->rx_injected++;
+		if (i & 1) {
+			local_irq_save(flags);
+			s31c_rx_frame(c, f, sizeof(f), true);
+			local_irq_restore(flags);
+		} else {
+			s31c_rx_frame(c, f, sizeof(f), false);
+		}
+	}
 }
 
 static const struct net_device_ops s31c_netdev_ops = {
@@ -952,9 +1749,24 @@ int s31c_set(const char *what, int val)
 		s31c->synth_only = val;
 	else if (!strcmp(what, "verbose"))
 		s31c->verbose = val;
-	else
+	else if (!strcmp(what, "join"))
+		s31c->join_ok = val;
+	else if (!strcmp(what, "txforce")) {
+		/* Only while the interface is up; the stop command clears it. */
+		if (!s31c->up)
+			return -ENETDOWN;
+		WRITE_ONCE(s31c->tx_force, val);
+		if (val)
+			netif_carrier_on(s31c->ndev);
+		else if (!READ_ONCE(s31c->connected))
+			netif_carrier_off(s31c->ndev);
+	} else if (!strcmp(what, "rxinject")) {
+		s31c_rx_inject(s31c, min(val, 1000));
+		return 0;
+	} else
 		return -EINVAL;
-	pr_info("synth %d verbose %d\n", s31c->synth_only, s31c->verbose);
+	pr_info("synth %d verbose %d join %d txforce %d\n", s31c->synth_only, s31c->verbose,
+		s31c->join_ok, s31c->tx_force);
 	return 0;
 }
 
@@ -969,6 +1781,20 @@ void s31c_stat(void)
 		c->scans_aborted, c->scans_failed, c->scan_req != NULL);
 	pr_info("stat: frames received %lu, held now %u, bss reported from frames %lu, synthesised %lu, tx dropped %lu\n",
 		c->frames_total, c->nframes, c->bss_frames, c->bss_synth, c->tx_dropped);
+	pr_info("stat: connection state %d, library %s, carrier %d, join %s; connects %lu (ok %lu, failed %lu, cancelled %lu, watchdog %lu), refused: not open %lu, locked %lu; disconnects %lu, reported %lu\n",
+		c->state, c->lib_active ? "active" : "idle", netif_carrier_ok(c->ndev),
+		c->join_ok ? "allowed" : "locked", c->connects, c->conn_ok, c->conn_failed,
+		c->conn_cancelled, c->conn_watchdog, c->conn_unsupported, c->conn_locked,
+		c->disconnects, c->disc_reported);
+	pr_info("stat: events connected %lu disconnected %lu (stale %lu, lost %u, pending %u), last reason %u, frames heard while connecting %lu\n",
+		c->ev_conn, c->ev_disc, c->ev_stale, c->ev_lost, c->ev_head - c->ev_tail,
+		c->last_reason, c->conn_frames);
+	pr_info("stat: tx queued %lu, sent %lu, errors %lu (last 0x%x), no-memory retries %lu, queue stops %lu, purged %lu, in queue %u, txforce %d\n",
+		c->tx_queued, c->tx_sent, c->tx_err, c->tx_last_err < 0 ? 0 : c->tx_last_err,
+		c->tx_nomem, c->tx_stops, c->tx_purged, skb_queue_len(&c->txq), c->tx_force);
+	pr_info("stat: rx frames %lu (deferred %lu, injected %lu), not connected %lu, bad length %lu, no memory %lu, in queue %u\n",
+		c->rx_frames, c->rx_deferred, c->rx_injected, c->rx_not_connected, c->rx_bad,
+		c->rx_nomem, skb_queue_len(&c->rxq));
 }
 
 static long s31c_read_mac(void *arg)
@@ -1005,6 +1831,11 @@ int s31c_init(void)
 	c->wiphy = wiphy;
 	spin_lock_init(&c->lock);
 	spin_lock_init(&c->frame_lock);
+	spin_lock_init(&c->ev_lock);
+	mutex_init(&c->tx_mutex);
+	skb_queue_head_init(&c->txq);
+	skb_queue_head_init(&c->rxq);
+	init_waitqueue_head(&c->data_wq);
 	INIT_LIST_HEAD(&c->cmds);
 	INIT_LIST_HEAD(&c->frames);
 	init_waitqueue_head(&c->wq);
@@ -1042,14 +1873,26 @@ int s31c_init(void)
 		goto err_ndev;
 	}
 	kthread_bind(c->thread, s31k_radio_cpu());
+	c->data_thread = kthread_create(s31c_data_thread, c, "s31r/data");
+	if (IS_ERR(c->data_thread)) {
+		ret = PTR_ERR(c->data_thread);
+		kthread_stop(c->thread);
+		goto err_ndev;
+	}
+	kthread_bind(c->data_thread, s31k_radio_cpu());
 	s31c = c;
 	WRITE_ONCE(s31k_scan_frame_cb, s31c_scan_frame);
+	WRITE_ONCE(s31k_sta_event_cb, s31c_sta_event);
+	WRITE_ONCE(s31k_sta_rx_cb, s31c_sta_rx);
 	wake_up_process(c->thread);
+	wake_up_process(c->data_thread);
 
 	ret = register_netdev(ndev);
 	if (ret) {
-		/* The thread stays, idle; nothing can queue a command for it. */
+		/* The threads stay, idle; nothing can queue work for them. */
 		WRITE_ONCE(s31k_scan_frame_cb, NULL);
+		WRITE_ONCE(s31k_sta_event_cb, NULL);
+		WRITE_ONCE(s31k_sta_rx_cb, NULL);
 		s31c = NULL;
 		goto err_ndev;
 	}
