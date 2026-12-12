@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Waveshare ESP32-S31-Zero board-level description.
+ *
+ * Sources: the vendor's product page and schematic (ESP32-S31-Zero-schematic.pdf,
+ * one sheet) and the pin defines of the vendor's ESP-IDF examples.
+ *
+ * Memory: the board is sold with 16 or 32 MB of flash and of PSRAM. The
+ * memory node of esp32s31.dtsi (16 MB at 0x50000000) is kept, because the
+ * boot loader maps only the first 16 MB of PSRAM and of flash; that is
+ * correct for every variant and leaves the second half of an N32 or R32
+ * part unused.
+ *
+ * Not described because there is no binding or driver for it here:
+ * - the WS2812B RGB LED, data input on GPIO60 through a level shifter
+ *   (active high, idle high through a 10 kOhm pull-up);
+ * - the RESET button, which is on CHIP_PU, not on a GPIO.
+ *
+ * GPIO33 and GPIO34 are the D- and D+ of the USB Type-C connector
+ * (USB Serial/JTAG) and are also wired to the 40-pin connector as LCD_R4
+ * and LCD_R5. Using them as GPIO ends the USB console.
+ */
+
+/dts-v1/;
+
+#include "esp32s31.dtsi"
+#include <dt-bindings/input/input.h>
+
+/ {
+	model = "Waveshare ESP32-S31-Zero";
+	compatible = "waveshare,esp32-s31-zero", "esp,esp32s31";
+
+	aliases {
+		i2c0 = &i2c0;
+		serial0 = &uart0;
+		serial1 = &usb_jtag;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		/*
+		 * S1 to ground with a 10 kOhm pull-up to 3.3 V. GPIO61 is also
+		 * the strapping pin that selects download mode at reset.
+		 */
+		button-boot {
+			label = "BOOT";
+			gpios = <&gpio 61 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_0>;
+			debounce-interval = <20>;
+		};
+	};
+};
+
+&espfunc {
+	/*
+	 * I2C0 on the pins the vendor uses for it: GPIO52 (TP_SDA) and GPIO53
+	 * (TP_SCL), pins 21 and 23 of the 40-pin connector. The pull-ups on
+	 * the board (R7, R29) are not fitted, hence the internal ones.
+	 */
+	i2c0_pins: i2c0-pins {
+		pinmux = <ESP_PINMUX(52, ESP_FUNC_S31_I2C0_SDA_ID)>,
+			 <ESP_PINMUX(53, ESP_FUNC_S31_I2C0_SCL_ID)>;
+
+		input-enable;
+		bias-pull-up;
+		drive-strength = <5>;
+		drive-open-drain;
+	};
+
+	/* SD card signals of the 40-pin connector: D0..D3, CMD, then CLK. */
+	sdmmc_data_pins: sdmmc-data-pins {
+		pinmux = <ESP_PINMUX(20, ESP_FUNC_S31_SDMMC_ID)>,
+			 <ESP_PINMUX(21, ESP_FUNC_S31_SDMMC_ID)>,
+			 <ESP_PINMUX(22, ESP_FUNC_S31_SDMMC_ID)>,
+			 <ESP_PINMUX(23, ESP_FUNC_S31_SDMMC_ID)>,
+			 <ESP_PINMUX(25, ESP_FUNC_S31_SDMMC_ID)>;
+
+		input-enable;
+		bias-pull-up;
+		drive-strength = <20>;
+	};
+
+	sdmmc_clk_pin: sdmmc-clk-pin {
+		pinmux = <ESP_PINMUX(24, ESP_FUNC_S31_SDMMC_ID)>;
+
+		bias-disable;
+		drive-strength = <20>;
+	};
+};
+
+&i2c0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c0_pins>;
+	clock-frequency = <100000>;
+	status = "okay";
+};
+
+/*
+ * UART0 on its default pads, TX on GPIO58 (through 499 Ohm) and RX on
+ * GPIO59, the two castellated pins marked TX and RX. Nothing on the board
+ * is connected to them.
+ */
+&uart0 {
+	status = "okay";
+};
+
+/*
+ * The board has no card socket. The signals go to the 40-pin connector
+ * only (shared with the resistive touch SPI of the vendor's display
+ * boards), so the controller stays off until a base board enables it.
+ */
+&sdmmc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdmmc_data_pins>, <&sdmmc_clk_pin>;
+	bus-width = <4>;
+	max-frequency = <25000000>;
+	broken-cd;
+	disable-wp;
+	status = "disabled";
+};
+
+/*
+ * USB 2.0 OTG high-speed port: D- and D+ are on two solder pads on the
+ * back of the board (P8, P9) through 0 Ohm resistors. No connector and no
+ * VBUS switch.
+ */
+&usb {
+	status = "okay";
+};
