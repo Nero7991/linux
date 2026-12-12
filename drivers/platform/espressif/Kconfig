@@ -26,8 +26,11 @@ config ESP32S31_RADIO_CFG80211
 	  Registers the radio with cfg80211 as a fullmac device: one wiphy and
 	  one station interface, wlan0. Bringing wlan0 up initialises and starts
 	  Espressif's Wi-Fi library, "iw dev wlan0 scan" scans through it,
-	  "iw dev wlan0 connect" joins an open network and frames pass between
-	  wlan0 and the library. Encrypted networks are not supported yet.
+	  "iw dev wlan0 connect" joins an open or a WPA2-PSK network and frames
+	  pass between wlan0 and the library. The WPA handshake is done by
+	  ESP-IDF's supplicant inside the payload; the PSK comes with the
+	  connect request (4-way handshake offload) or, for iw, from
+	  "cfg psk" in /proc/s31radio.
 
 config ESP32S31_RADIO_BT_HCI
 	bool "ESP32-S31 radio: Bluetooth HCI device"

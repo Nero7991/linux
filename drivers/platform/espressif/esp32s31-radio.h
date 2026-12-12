@@ -54,11 +54,15 @@ int s31c_init(void);
 bool s31c_is_up(void);
 void s31c_stat(void);
 int s31c_set(const char *what, int val);
+int s31c_set_key(const char *key, size_t len);
+bool s31c_idle(void);
 #else
 static inline int s31c_init(void) { return 0; }
 static inline bool s31c_is_up(void) { return false; }
 static inline void s31c_stat(void) { }
 static inline int s31c_set(const char *what, int val) { return -EOPNOTSUPP; }
+static inline int s31c_set_key(const char *key, size_t len) { return -EOPNOTSUPP; }
+static inline bool s31c_idle(void) { return true; }
 #endif
 
 /* esp32s31-radio.c, for the HCI device; radio task, s31r_lock held. */
@@ -185,7 +189,12 @@ int s31w_scan_begin(const struct s31w_scan_req *req);
 int s31w_scan_stop(void);
 int s31w_scan_end(void);
 int s31w_scan_records(struct s31w_rec *out, int max, int *total);
-/* Stage 4. */
+/* Stage 4, stage 5 (auth and key). */
+#define S31W_AUTH_OPEN		0
+#define S31W_AUTH_WPA2_PSK	1	/* WPA2-PSK or better */
+#define S31W_AUTH_WPA_PSK	2	/* WPA (version 1) accepted too */
+#define S31W_KEY_MAX		64
+
 struct s31w_conn_req {
 	u8 ssid[32];
 	u8 ssid_len;
@@ -194,7 +203,10 @@ struct s31w_conn_req {
 	u8 channel;		/* hint, 0: none */
 	u8 join;		/* 0: look for the network only, never authenticate */
 	u8 frames;		/* deliver beacons and probe responses of the search */
-	u8 pad;
+	u8 auth;		/* S31W_AUTH_* */
+	u8 pmf_required;
+	u8 key_len;		/* 8..63: passphrase; 64: the PSK as hex digits */
+	u8 key[S31W_KEY_MAX];
 };
 
 int s31w_connect(const struct s31w_conn_req *req);
@@ -203,6 +215,9 @@ void s31w_conn_stat(u32 *out);
 int s31w_ap_info(struct s31w_rec *out);
 int s31w_tx(const void *frame, u32 len);
 int s31w_rx_enable(int on);
+/* Stage 5: supplicant self-test. out: checks, failures, microseconds per PMK. */
+int s31w_selftest(u32 *out);
+#define S31W_CONN_STAT_WORDS	8	/* what s31w_conn_stat() writes */
 /* Stage 6a: Bluetooth controller (ESP-IDF's, HCI through its VHCI calls). */
 int s31b_init(int cpu_mhz);
 int s31b_enable(void);

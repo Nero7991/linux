@@ -433,6 +433,11 @@ static int s31r_phy(char *args)
  *                                        synthesised from the scan records
  *                                        instead of the received frames
  *   echo "cfg verbose 1|0"       > ...  one line per BSS (no names) per scan
+ *   echo "cfg psk <key>"         > ...  WPA2 passphrase (8 to 63 characters) or
+ *                                       PSK (64 hex digits) for the next
+ *                                       connect; never logged; "cfg psk"
+ *                                       alone forgets it
+ *   echo "wpa selftest"          > ...  supplicant self-test (test vectors)
  */
 
 /* CPU clock the boot chain sets (CPLL, 320 MHz); the ROM delay loop needs it. */
@@ -1013,9 +1018,41 @@ static int s31r_exec(char *line)
 		s31r_clk_show("phydis");
 		return 0;
 	}
+	if (!strcmp(cmd, "wpa")) {
+		/*
+		 * "wpa selftest": published vectors through the supplicant's
+		 * crypto and a made-up WPA2-PSK handshake through its state
+		 * machine, in the payload; nothing reaches the radio.
+		 */
+		u32 out[3] = { };
+		int r;
+
+		a = strsep(&line, " \t\n");
+		if (!a || strcmp(a, "selftest"))
+			return -EINVAL;
+		if (!s31c_idle())
+			return -EBUSY;
+		r = s31w_selftest(out);
+		pr_info("wpa: selftest: %u checks, %u failed, PMK derivation %u ms\n", out[0],
+			out[1], out[2] / 1000);
+		return r ? -EIO : 0;
+	}
 	if (!strcmp(cmd, "cfg")) {
 		/* "cfg synth 1": cfg80211 scans report synthesised records only. */
 		a = strsep(&line, " \t\n");
+		if (a && !strcmp(a, "psk")) {
+			/*
+			 * "cfg psk <passphrase or 64 hex digits>": the key for the
+			 * next connect; the rest of the line, spaces included.
+			 * "cfg psk" alone forgets it. Never logged.
+			 */
+			size_t n = line ? strcspn(line, "\n") : 0;
+			int r = s31c_set_key(line, n);
+
+			if (line)
+				memzero_explicit(line, n);
+			return r;
+		}
 		b = strsep(&line, " \t\n");
 		if (!a || !b || kstrtou32(b, 0, &val))
 			return -EINVAL;
@@ -1129,7 +1166,7 @@ static ssize_t s31r_write(struct file *f, const char __user *ubuf, size_t len, l
 	}
 	if (IS_ERR(t)) {
 		ret = PTR_ERR(t);
-		kfree(c);
+		kfree_sensitive(c);
 	} else if (!wait_for_completion_timeout(&c->done, 45 * HZ)) {
 		/* The thread faulted or hangs. It still owns c: leak it. */
 		pr_err("command did not finish\n");
@@ -1138,7 +1175,8 @@ static ssize_t s31r_write(struct file *f, const char __user *ubuf, size_t len, l
 		ret = -ETIMEDOUT;
 	} else {
 		ret = c->ret;
-		kfree(c);
+		/* The line may have held a passphrase ("cfg psk"). */
+		kfree_sensitive(c);
 	}
 	mutex_unlock(&s31r_lock);
 	return ret ? ret : len;

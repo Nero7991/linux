@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * ESP32-S31 radio: cfg80211 fullmac station interface. Stage 3: scan.
- * Stage 4: connection to an open network and the data path.
+ * Stage 4: connection to an open network and the data path. Stage 5:
+ * WPA2-PSK, with ESP-IDF's supplicant inside the payload.
  *
  * One wiphy and one station netdev (wlan0) on top of Espressif's Wi-Fi
  * library, which runs inside the kernel (esp32s31-radio.c, -osal.c):
  *
  *   ip link set wlan0 up     esp_wifi_init (first time), set_mode(STA), start
  *   iw dev wlan0 scan        esp_wifi_scan_start, results to cfg80211
- *   iw dev wlan0 connect X   esp_wifi_set_config, esp_wifi_connect (open only)
+ *   iw dev wlan0 connect X   esp_wifi_set_config, esp_wifi_connect
  *   iw dev wlan0 disconnect  esp_wifi_disconnect
  *   ip link set wlan0 down   esp_wifi_stop
  *
@@ -27,14 +28,32 @@
  * seen as a frame is reported with information elements synthesised from the
  * record; "cfg synth 1" in /proc/s31radio forces that path for every BSS.
  *
- * Connection (stage 4). Open networks only: a request with privacy, a
- * cipher, a key management suite or a key gets -EOPNOTSUPP. The library does
- * the search, authentication and association by itself and answers with
+ * Connection (stage 4). The library does the search, authentication and
+ * association by itself and answers with
  * WIFI_EVENT_STA_CONNECTED or WIFI_EVENT_STA_DISCONNECTED (one attempt, one
  * event), which become cfg80211_connect_bss(), cfg80211_connect_timeout(),
  * cfg80211_connect_result() or cfg80211_disconnected(); the reason code
  * mapping is in s31c_connect_failed() and s31c_reason(). The carrier follows
  * the connection.
+ *
+ * WPA2-PSK (stage 5). The 4-way handshake, the group key handshake and the
+ * key installation are done by ESP-IDF's supplicant inside the payload; EAPOL
+ * frames never reach wlan0. The driver only hands over the key, which comes
+ * one of two ways:
+ *   - with the connect request, as the 256-bit PSK (NL80211_ATTR_PMK). The
+ *     wiphy announces NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK, which is
+ *     what makes wpa_supplicant's nl80211 driver send it;
+ *   - from "cfg psk <passphrase or 64 hex digits>" in /proc/s31radio, kept
+ *     for the next connect request that is accepted and then wiped. This is
+ *     for "iw dev wlan0 connect", which cannot carry a WPA key.
+ * A passphrase goes to the payload as it is (the supplicant derives the PSK
+ * when the library has found the access point), a PSK as 64 hex digits.
+ * Neither is ever logged. The library chooses cipher and key management from
+ * the access point's RSN element; the request's suites are only checked.
+ * In ESP-IDF WIFI_EVENT_STA_CONNECTED comes after the handshake, so cfg80211
+ * is told "connected" and "port authorized" together, and a failed handshake
+ * (wrong passphrase) ends the attempt with reason 15 or 204. Neither has been
+ * observed here yet: no network has been joined.
  *
  * Joining is locked by default ("cfg join 1" in /proc/s31radio unlocks it):
  * while locked, .connect only accepts names that start with "s31-no-such"
@@ -84,10 +103,12 @@
 #define pr_fmt(fmt) "s31radio: cfg80211: " fmt
 
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
 #include <linux/if_vlan.h>
 #include <linux/ieee80211.h>
+#include <linux/hex.h>
 #include <linux/kernel.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
@@ -182,6 +203,7 @@ struct s31c {
 	/* Station connection. state .. conn_deadline belong to the command thread. */
 	int state;
 	bool lib_active;		/* the library is connecting or connected */
+	bool secure;			/* this attempt or connection uses WPA */
 	bool local_disc;		/* a disconnect request is being carried out */
 	u16 local_reason;
 	struct s31w_conn_req conn;
@@ -201,12 +223,18 @@ struct s31c {
 	wait_queue_head_t data_wq;
 	struct task_struct *data_thread;
 
+	/* The key of "cfg psk", for the next connect request. */
+	struct mutex key_lock;
+	u8 key[S31W_KEY_MAX];
+	u8 key_len;
+
 	bool synth_only, verbose;
 	/* totals since boot */
 	unsigned long opens, stops, scans, scans_ok, scans_aborted, scans_failed;
 	unsigned long bss_frames, bss_synth, frames_total, tx_dropped;
 	unsigned long connects, conn_ok, conn_failed, conn_cancelled, conn_unsupported;
 	unsigned long conn_locked, conn_watchdog, disconnects, disc_reported;
+	unsigned long conn_wpa, conn_offload, conn_nokey, port_authorized;
 	unsigned long ev_conn, ev_disc, ev_stale, conn_frames;
 	unsigned int last_reason;
 	unsigned long tx_queued, tx_sent, tx_err, tx_nomem, tx_stops, tx_purged;
@@ -914,7 +942,10 @@ static const char *s31c_reason_name(unsigned int reason)
 	case 4:		return "DISASSOC_DUE_TO_INACTIVITY";
 	case 5:		return "ASSOC_TOOMANY";
 	case 8:		return "ASSOC_LEAVE";
+	case 14:	return "MIC_FAILURE";
 	case 15:	return "4WAY_HANDSHAKE_TIMEOUT";
+	case 16:	return "GROUP_KEY_UPDATE_TIMEOUT";
+	case 17:	return "IE_IN_4WAY_DIFFERS";
 	case 200:	return "BEACON_TIMEOUT";
 	case 201:	return "NO_AP_FOUND";
 	case 202:	return "AUTH_FAIL";
@@ -941,7 +972,9 @@ static const char *s31c_reason_name(unsigned int reason)
  *   2 (authentication expired)  connect timeout, NL80211_TIMEOUT_AUTH
  *   4 (association expired)     connect timeout, NL80211_TIMEOUT_ASSOC
  *   5 (too many stations)       status 17, AP unable to handle new stations
- *   everything else             status 1, unspecified failure
+ *   everything else             status 1, unspecified failure. That includes
+ *                               15 and 204, the handshake timeouts a wrong
+ *                               passphrase ends in, and 202.
  *
  * The reason code itself is not a status code and cannot be passed on; it is
  * in the kernel log line.
@@ -997,6 +1030,7 @@ static void s31c_on_connected(struct s31c *c, const struct s31c_sta_ev *ev)
 	struct cfg80211_bss *bss;
 	struct s31w_rec rec;
 	const char *src = "the search";
+	u32 hook[S31W_CONN_STAT_WORDS];
 	int r, n;
 
 	c->ev_conn++;
@@ -1039,19 +1073,31 @@ static void s31c_on_connected(struct s31c *c, const struct s31c_sta_ev *ev)
 	/* Takes over the reference to bss. */
 	cfg80211_connect_bss(c->ndev, ev->bssid, bss, NULL, 0, NULL, 0, WLAN_STATUS_SUCCESS,
 			     GFP_KERNEL, NL80211_TIMEOUT_UNSPECIFIED);
+	/*
+	 * With WPA the library reports the connection when the supplicant in
+	 * the payload has finished the 4-way handshake and installed the keys.
+	 */
+	if (c->secure) {
+		cfg80211_port_authorized(c->ndev, ev->bssid, NULL, 0, GFP_KERNEL);
+		c->port_authorized++;
+	}
 	c->state = S31C_CONNECTED;
 	c->conn_ok++;
 	WRITE_ONCE(c->connected, true);
 	netif_carrier_on(c->ndev);
 	netif_wake_queue(c->ndev);
-	pr_info("connected after %lld ms: channel %u, association id %u, %d frames heard, bss from %s\n",
-		ktime_ms_delta(ktime_get(), c->conn_t0), ev->channel, ev->aid, n, src);
+	s31w_conn_stat(hook);
+	pr_info("connected after %lld ms: channel %u, association id %u, %d frames heard, bss from %s, security %s\n",
+		ktime_ms_delta(ktime_get(), c->conn_t0), ev->channel, ev->aid, n, src,
+		c->secure ? "WPA, port authorized" : "none");
+	pr_info("connected: supplicant totals: EAPOL-Key frames received %u, sent %u, keys installed %u, handshakes completed %u\n",
+		hook[4], hook[5], hook[6], hook[7]);
 }
 
 static void s31c_on_disconnected(struct s31c *c, const struct s31c_sta_ev *ev)
 {
 	const char *how;
-	u32 hook[2];
+	u32 hook[S31W_CONN_STAT_WORDS];
 	bool local;
 	u16 reason;
 	int n;
@@ -1069,6 +1115,11 @@ static void s31c_on_disconnected(struct s31c *c, const struct s31c_sta_ev *ev)
 		pr_info("connect failed after %lld ms: reason %u (%s), reported to cfg80211 as %s; %d frames heard; wpa_sta_connect hook calls %u, refused %u\n",
 			ktime_ms_delta(ktime_get(), c->conn_t0), ev->reason,
 			s31c_reason_name(ev->reason), how, n, hook[0], hook[1]);
+		if (c->secure && (hook[0] != hook[1] || c->verbose))
+			pr_info("connect failed: security WPA; supplicant totals: EAPOL-Key frames received %u, sent %u, keys installed %u, handshakes completed %u%s\n",
+				hook[4], hook[5], hook[6], hook[7],
+				ev->reason == 15 || ev->reason == 204 ?
+				"; a handshake timeout usually means a wrong passphrase" : "");
 		break;
 	case S31C_CONNECTED:
 		s31c_link_down(c);
@@ -1135,6 +1186,7 @@ static void s31c_do_connect(struct s31c *c, struct s31c_cmd *cmd)
 		s31c_lib_disconnect(c);
 	}
 	if (!s31r_wifi_started || c->state != S31C_IDLE) {
+		memzero_explicit(cmd->conn.key, sizeof(cmd->conn.key));
 		c->conn_failed++;
 		cfg80211_connect_result(c->ndev, NULL, NULL, 0, NULL, 0,
 					WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
@@ -1142,7 +1194,9 @@ static void s31c_do_connect(struct s31c *c, struct s31c_cmd *cmd)
 	}
 
 	c->conn = cmd->conn;
+	memzero_explicit(cmd->conn.key, sizeof(cmd->conn.key));
 	c->conn.frames = !c->synth_only;
+	c->secure = c->conn.auth != S31W_AUTH_OPEN;
 	c->local_disc = false;
 	spin_lock_irqsave(&c->frame_lock, flags);
 	c->rx_beacon = c->rx_presp = c->rx_type8 = 0;
@@ -1154,6 +1208,9 @@ static void s31c_do_connect(struct s31c *c, struct s31c_cmd *cmd)
 	c->conn_t0 = ktime_get();
 	c->conn_deadline = jiffies + S31C_CONNECT_TIMEOUT;
 	r = s31w_connect(&c->conn);
+	/* The payload has the key now (in the library's station profile). */
+	memzero_explicit(c->conn.key, sizeof(c->conn.key));
+	c->conn.key_len = 0;
 	if (r) {
 		pr_info("connect: the library refused, 0x%x\n", r);
 		s31c_conn_frames(c, false);
@@ -1165,8 +1222,10 @@ static void s31c_do_connect(struct s31c *c, struct s31c_cmd *cmd)
 	}
 	c->lib_active = true;
 	if (c->verbose)
-		pr_info("connect: started, ssid_len %u, bssid %s, channel hint %u, join %s\n",
+		pr_info("connect: started, ssid_len %u, bssid %s, channel hint %u, security %s, join %s\n",
 			c->conn.ssid_len, c->conn.bssid_set ? "given" : "any", c->conn.channel,
+			c->conn.auth == S31W_AUTH_OPEN ? "open" :
+			c->conn.auth == S31W_AUTH_WPA_PSK ? "WPA or WPA2 PSK" : "WPA2-PSK",
 			c->conn.join ? "allowed" : "locked");
 }
 
@@ -1218,6 +1277,10 @@ static int s31c_do_stop(struct s31c *c)
 	int ret;
 
 	c->stops++;
+	mutex_lock(&c->key_lock);
+	memzero_explicit(c->key, sizeof(c->key));
+	c->key_len = 0;
+	mutex_unlock(&c->key_lock);
 	s31c_link_down(c);
 	mutex_lock(&c->tx_mutex);
 	c->tx_ok = false;
@@ -1348,7 +1411,7 @@ static int s31c_thread(void *arg)
 			continue;
 		}
 		if (cmd->nowait) {
-			kfree(cmd);
+			kfree_sensitive(cmd);	/* a connect command held a key */
 			continue;
 		}
 		if (ret)
@@ -1443,9 +1506,62 @@ static void s31c_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
 	s31k_event_kick();
 }
 
+static const u32 s31c_cipher_suites[] = {
+	WLAN_CIPHER_SUITE_TKIP,
+	WLAN_CIPHER_SUITE_CCMP,
+	WLAN_CIPHER_SUITE_AES_CMAC,	/* management frame protection (BIP) */
+};
+
+static const u32 s31c_akm_suites[] = {
+	WLAN_AKM_SUITE_PSK,
+};
+
+static bool s31c_cipher_ok(u32 suite)
+{
+	return suite == WLAN_CIPHER_SUITE_CCMP || suite == WLAN_CIPHER_SUITE_TKIP;
+}
+
 /*
- * Open networks only. cfg80211 gets the answer later, from the command
- * thread: cfg80211_connect_bss(), cfg80211_connect_timeout() or
+ * What the request says about security, checked against what the payload's
+ * supplicant can do: WPA or WPA2 with a pre-shared key, CCMP or TKIP. The
+ * suites are not passed on; the library takes them from the access point.
+ * Returns S31W_AUTH_* for a request with WPA attributes, S31W_AUTH_OPEN for
+ * one without, or a negative error.
+ */
+static int s31c_connect_security(const struct cfg80211_connect_params *sme)
+{
+	const struct cfg80211_crypto_settings *cr = &sme->crypto;
+	int i;
+
+	/* WEP keys, SAE, shared key or other authentication algorithms. */
+	if (sme->key_len || cr->sae_pwd ||
+	    (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
+	     sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC))
+		return -EOPNOTSUPP;
+	if (!sme->privacy && !cr->wpa_versions && !cr->n_ciphers_pairwise && !cr->cipher_group &&
+	    !cr->n_akm_suites && !cr->psk)
+		return S31W_AUTH_OPEN;
+	if (cr->wpa_versions & ~(NL80211_WPA_VERSION_1 | NL80211_WPA_VERSION_2))
+		return -EOPNOTSUPP;
+	for (i = 0; i < cr->n_ciphers_pairwise; i++)
+		if (!s31c_cipher_ok(cr->ciphers_pairwise[i]))
+			return -EOPNOTSUPP;
+	if (cr->cipher_group && !s31c_cipher_ok(cr->cipher_group))
+		return -EOPNOTSUPP;
+	for (i = 0; i < cr->n_akm_suites; i++)
+		if (cr->akm_suites[i] != WLAN_AKM_SUITE_PSK &&
+		    cr->akm_suites[i] != WLAN_AKM_SUITE_PSK_SHA256)
+			return -EOPNOTSUPP;
+	if ((cr->wpa_versions & NL80211_WPA_VERSION_1) &&
+	    !(cr->wpa_versions & NL80211_WPA_VERSION_2))
+		return S31W_AUTH_WPA_PSK;
+	/* Both versions allowed: the library takes the better one it finds. */
+	return cr->wpa_versions & NL80211_WPA_VERSION_1 ? S31W_AUTH_WPA_PSK : S31W_AUTH_WPA2_PSK;
+}
+
+/*
+ * cfg80211 gets the answer later, from the command thread:
+ * cfg80211_connect_bss(), cfg80211_connect_timeout() or
  * cfg80211_connect_result().
  */
 static int s31c_connect(struct wiphy *wiphy, struct net_device *dev,
@@ -1455,16 +1571,14 @@ static int s31c_connect(struct wiphy *wiphy, struct net_device *dev,
 	struct ieee80211_channel *chan = sme->channel ? sme->channel : sme->channel_hint;
 	struct s31c_cmd *cmd;
 	unsigned long flags;
+	int auth;
 
 	if (!c->up)
 		return -ENETDOWN;
 	if (!sme->ssid || !sme->ssid_len || sme->ssid_len > IEEE80211_MAX_SSID_LEN)
 		return -EINVAL;
-	if (sme->privacy || sme->crypto.wpa_versions || sme->crypto.n_ciphers_pairwise ||
-	    sme->crypto.cipher_group || sme->crypto.n_akm_suites || sme->crypto.psk ||
-	    sme->crypto.sae_pwd || sme->key_len || sme->mfp == NL80211_MFP_REQUIRED ||
-	    (sme->auth_type != NL80211_AUTHTYPE_OPEN_SYSTEM &&
-	     sme->auth_type != NL80211_AUTHTYPE_AUTOMATIC)) {
+	auth = s31c_connect_security(sme);
+	if (auth < 0 || (auth == S31W_AUTH_OPEN && sme->mfp == NL80211_MFP_REQUIRED)) {
 		c->conn_unsupported++;
 		return -EOPNOTSUPP;
 	}
@@ -1480,6 +1594,32 @@ static int s31c_connect(struct wiphy *wiphy, struct net_device *dev,
 		return -ENOMEM;
 	cmd->type = S31C_CONNECT;
 	cmd->nowait = true;
+
+	/* The key: the PSK of the request, else the one of "cfg psk". */
+	mutex_lock(&c->key_lock);
+	if (sme->crypto.psk) {
+		bin2hex((char *)cmd->conn.key, sme->crypto.psk, WLAN_PMK_LEN);
+		cmd->conn.key_len = 2 * WLAN_PMK_LEN;
+		c->conn_offload++;
+	} else if (c->key_len) {
+		memcpy(cmd->conn.key, c->key, c->key_len);
+		cmd->conn.key_len = c->key_len;
+		memzero_explicit(c->key, sizeof(c->key));
+		c->key_len = 0;
+	}
+	mutex_unlock(&c->key_lock);
+	if (cmd->conn.key_len) {
+		/* "iw connect" sends no WPA attributes: the key alone asks for WPA2. */
+		cmd->conn.auth = auth == S31W_AUTH_OPEN ? S31W_AUTH_WPA2_PSK : auth;
+		cmd->conn.pmf_required = sme->mfp == NL80211_MFP_REQUIRED;
+		c->conn_wpa++;
+	} else if (auth != S31W_AUTH_OPEN) {
+		kfree(cmd);
+		c->conn_nokey++;
+		pr_info("connect refused: the request asks for WPA but brings no PSK, and none was set with \"cfg psk\"\n");
+		return -EINVAL;
+	}
+
 	memcpy(cmd->conn.ssid, sme->ssid, sme->ssid_len);
 	cmd->conn.ssid_len = sme->ssid_len;
 	if (sme->bssid) {
@@ -1770,9 +1910,46 @@ int s31c_set(const char *what, int val)
 	return 0;
 }
 
+/*
+ * "cfg psk": a WPA passphrase (8 to 63 printable ASCII characters) or the PSK
+ * as 64 hex digits, for the next connect request that is accepted; an empty
+ * key forgets it. The key is never logged.
+ */
+int s31c_set_key(const char *key, size_t len)
+{
+	struct s31c *c = s31c;
+	size_t i;
+
+	if (!c)
+		return -ENODEV;
+	if (len && (len < 8 || len > S31W_KEY_MAX))
+		return -EINVAL;
+	for (i = 0; i < len; i++)
+		if (len == S31W_KEY_MAX ? !isxdigit(key[i]) : (key[i] < 32 || key[i] > 126))
+			return -EINVAL;
+	mutex_lock(&c->key_lock);
+	memzero_explicit(c->key, sizeof(c->key));
+	if (len)
+		memcpy(c->key, key, len);
+	c->key_len = len;
+	mutex_unlock(&c->key_lock);
+	pr_info("key for the next connect: %s\n", !len ? "none" :
+		len == S31W_KEY_MAX ? "set (PSK)" : "set (passphrase)");
+	return 0;
+}
+
+/* No scan, no connection attempt, no connection: the supplicant is at rest. */
+bool s31c_idle(void)
+{
+	struct s31c *c = s31c;
+
+	return !c || (READ_ONCE(c->state) == S31C_IDLE && !c->conn_queued && !c->scan_req);
+}
+
 void s31c_stat(void)
 {
 	struct s31c *c = s31c;
+	u32 hook[S31W_CONN_STAT_WORDS];
 
 	if (!c)
 		return;
@@ -1795,6 +1972,12 @@ void s31c_stat(void)
 	pr_info("stat: rx frames %lu (deferred %lu, injected %lu), not connected %lu, bad length %lu, no memory %lu, in queue %u\n",
 		c->rx_frames, c->rx_deferred, c->rx_injected, c->rx_not_connected, c->rx_bad,
 		c->rx_nomem, skb_queue_len(&c->rxq));
+	s31w_conn_stat(hook);
+	pr_info("stat: security: key for the next connect %s; connects with a key %lu (PSK from the request %lu), refused for want of a key %lu, port authorized %lu\n",
+		c->key_len ? "set" : "none", c->conn_wpa, c->conn_offload, c->conn_nokey,
+		c->port_authorized);
+	pr_info("stat: supplicant: wpa_sta_connect calls %u (refused by the join lock %u), EAPOL-Key frames received %u, sent %u, keys installed %u, handshakes completed %u\n",
+		hook[0], hook[1], hook[4], hook[5], hook[6], hook[7]);
 }
 
 static long s31c_read_mac(void *arg)
@@ -1833,6 +2016,7 @@ int s31c_init(void)
 	spin_lock_init(&c->frame_lock);
 	spin_lock_init(&c->ev_lock);
 	mutex_init(&c->tx_mutex);
+	mutex_init(&c->key_lock);
 	skb_queue_head_init(&c->txq);
 	skb_queue_head_init(&c->rxq);
 	init_waitqueue_head(&c->data_wq);
@@ -1848,6 +2032,17 @@ int s31c_init(void)
 	wiphy->max_scan_ssids = 1;
 	wiphy->max_scan_ie_len = 0;
 	ether_addr_copy(wiphy->perm_addr, mac);
+	/*
+	 * WPA and WPA2 with a pre-shared key; the handshake is done by the
+	 * supplicant in the payload, so a connect request may bring the PSK.
+	 */
+	wiphy->cipher_suites = s31c_cipher_suites;
+	wiphy->n_cipher_suites = ARRAY_SIZE(s31c_cipher_suites);
+	wiphy->akm_suites = s31c_akm_suites;
+	wiphy->n_akm_suites = ARRAY_SIZE(s31c_akm_suites);
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
+	/* The library uses management frame protection when the access point offers it. */
+	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MFP_OPTIONAL);
 
 	ret = wiphy_register(wiphy);
 	if (ret)
