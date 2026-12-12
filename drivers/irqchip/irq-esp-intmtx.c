@@ -43,11 +43,12 @@ static const struct esp_intmtx_percpu_src esp_intmtx_percpu_srcs[] = {
 };
 
 /*
- * Largest ETS source we'll accept from DT. The matrix has ~100 sources
- * on the chip; cap at 127 here defensively — anything beyond
- * INTMTX_MAX_SRC writes off the documented window.
+ * Largest ETS source we'll accept. The chip has 170 sources (ESP-IDF's
+ * ETS_MAX_INTR_SOURCE); their map registers end at 0x2a4 and the status
+ * registers follow at 0x2a8. The Bluetooth controller uses source 133
+ * (MODEM_BT_MAC_INT1).
  */
-#define INTMTX_MAX_SRC		127U
+#define INTMTX_MAX_SRC		169U
 
 struct esp_intmtx {
 	void __iomem		*base;
