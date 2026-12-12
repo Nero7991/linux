@@ -424,13 +424,25 @@ static int s31r_phy(char *args)
  *   echo "wifi stat"             > ...  heap, tasks, interrupts, timers
  *   echo "wifi all"              > ...  init, start, scan
  *   echo "loglevel N"            > ...  library log level (default 3, info)
+ *
+ * Stage 3 (esp32s31-radio-cfg80211.c) registers wlan0; "ip link set wlan0 up"
+ * does init and start, "down" does stop. While wlan0 is up only "wifi scan"
+ * and "wifi stat" are accepted here.
+ *   echo "cfg synth 1|0"         > ...  cfg80211 scans report BSS entries
+ *                                        synthesised from the scan records
+ *                                        instead of the received frames
+ *   echo "cfg verbose 1|0"       > ...  one line per BSS (no names) per scan
  */
 
 /* CPU clock the boot chain sets (CPLL, 320 MHz); the ROM delay loop needs it. */
 #define S31R_CPU_MHZ		320
-#define WIFI_EVENT_SCAN_DONE	1
-#define WIFI_EVENT_STA_START	2
+#define WIFI_EVENT_SCAN_DONE	S31R_EVENT_SCAN_DONE
+#define WIFI_EVENT_STA_START	S31R_EVENT_STA_START
+#define WIFI_EVENT_STA_STOP	S31R_EVENT_STA_STOP
 #define S31R_MAX_AP		32
+
+/* What has been done to the Wi-Fi library so far; changed under s31r_lock. */
+bool s31r_wifi_inited, s31r_wifi_started;
 
 static const char *s31r_authmode(u8 m)
 {
@@ -451,6 +463,8 @@ static int s31r_wifi_init(int srx, int drx)
 		(u32)s31k_free_heap());
 	r = s31w_init(S31R_CPU_MHZ, srx, drx);
 	pr_info("wifi: init returned %d (0x%x)\n", r, r);
+	if (!r)
+		s31r_wifi_inited = true;
 	s31r_clk_show("wifi init");
 	s31k_stat();
 	return r ? -EIO : 0;
@@ -467,6 +481,8 @@ static int s31r_wifi_start(void)
 		return -EIO;
 	r = s31k_wait_event(WIFI_EVENT_STA_START, 5000);
 	pr_info("wifi: WIFI_EVENT_STA_START %s\n", r ? "NOT seen within 5 s" : "received");
+	if (!r)
+		s31r_wifi_started = true;
 	s31r_clk_show("wifi start");
 	s31k_stat();
 	return r;
@@ -505,6 +521,38 @@ static int s31r_wifi_scan(void)
 	return 0;
 }
 
+static int s31r_wifi_stop(void)
+{
+	int r, ev;
+
+	s31k_event_clear(WIFI_EVENT_STA_STOP);
+	r = s31w_stop();
+	pr_info("wifi: stop returned %d (0x%x)\n", r, r);
+	if (r)
+		return -EIO;
+	ev = s31k_wait_event(WIFI_EVENT_STA_STOP, 5000);
+	pr_info("wifi: WIFI_EVENT_STA_STOP %s\n", ev ? "NOT seen within 5 s" : "received");
+	s31r_wifi_started = false;
+	return 0;
+}
+
+/* For the cfg80211 driver: bring the library to "started", or stop it. */
+int s31r_wifi_up(void)
+{
+	int r = 0;
+
+	if (!s31r_wifi_inited)
+		r = s31r_wifi_init(0, 0);
+	if (!r && !s31r_wifi_started)
+		r = s31r_wifi_start();
+	return r;
+}
+
+int s31r_wifi_down(void)
+{
+	return s31r_wifi_started ? s31r_wifi_stop() : 0;
+}
+
 static int s31r_wifi(char *args)
 {
 	int srx = 0, drx = 0, repeat = 1, r;
@@ -524,6 +572,9 @@ static int s31r_wifi(char *args)
 	}
 	if (!sub)
 		return -EINVAL;
+	/* While wlan0 is up the interface owns init, start and stop. */
+	if (s31c_is_up() && strcmp(sub, "scan") && strcmp(sub, "stat"))
+		return -EBUSY;
 	if (!strcmp(sub, "init"))
 		return s31r_wifi_init(srx, drx);
 	if (!strcmp(sub, "start"))
@@ -533,19 +584,17 @@ static int s31r_wifi(char *args)
 			r = s31r_wifi_scan();
 		return r;
 	}
-	if (!strcmp(sub, "stop")) {
-		r = s31w_stop();
-		pr_info("wifi: stop returned %d (0x%x)\n", r, r);
-		return r ? -EIO : 0;
-	}
+	if (!strcmp(sub, "stop"))
+		return s31r_wifi_stop();
 	if (!strcmp(sub, "stat")) {
 		s31r_clk_show("wifi stat");
 		s31k_stat();
+		s31c_stat();
 		return 0;
 	}
 	if (!strcmp(sub, "all")) {
-		r = s31r_wifi_init(srx, drx);
-		if (!r)
+		r = s31r_wifi_inited ? 0 : s31r_wifi_init(srx, drx);
+		if (!r && !s31r_wifi_started)
 			r = s31r_wifi_start();
 		if (!r)
 			r = s31r_wifi_scan();
@@ -617,6 +666,14 @@ static int s31r_exec(char *line)
 		s31r_clk_show("phydis");
 		return 0;
 	}
+	if (!strcmp(cmd, "cfg")) {
+		/* "cfg synth 1": cfg80211 scans report synthesised records only. */
+		a = strsep(&line, " \t\n");
+		b = strsep(&line, " \t\n");
+		if (!a || !b || kstrtou32(b, 0, &val))
+			return -EINVAL;
+		return s31c_set(a, val);
+	}
 	if (!strcmp(cmd, "loglevel")) {
 		a = strsep(&line, " \t\n");
 		if (!a || kstrtoint(a, 0, &s31k_loglevel))
@@ -673,7 +730,7 @@ static int s31r_thread(void *arg)
 	return 0;
 }
 
-static DEFINE_MUTEX(s31r_lock);
+DEFINE_MUTEX(s31r_lock);
 
 static ssize_t s31r_write(struct file *f, const char __user *ubuf, size_t len, loff_t *off)
 {
@@ -823,6 +880,8 @@ static int __init s31r_init(void)
 		pr_err("OS layer init failed\n");
 	s31r_data_snap = kmemdup(s31r_payload_data_start,
 				 s31r_payload_data_end - s31r_payload_data_start, GFP_KERNEL);
+	if (s31c_init())
+		pr_err("cfg80211 registration failed\n");
 	return 0;
 }
 late_initcall(s31r_init);

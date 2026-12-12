@@ -3,6 +3,8 @@
 #define _ESP32S31_RADIO_H
 
 #include <linux/compiler.h>
+#include <linux/errno.h>
+#include <linux/mutex.h>
 #include <linux/stdarg.h>
 #include <linux/types.h>
 
@@ -20,6 +22,40 @@ int s31k_wait_event(int id, unsigned int timeout_ms);
 void s31k_event_clear(int id);
 void s31k_stat(void);
 extern int s31k_loglevel;
+u32 s31k_event_word(int id);
+int s31k_wait_event_or(int id, unsigned long *word, int bit, unsigned int timeout_ms);
+void s31k_event_kick(void);
+int s31k_radio_cpu(void);
+void s31k_mem(u32 *sram_used, u32 *sram_peak, u32 *km_live);
+extern void (*s31k_scan_frame_cb)(u32 type, const u8 *frame, u32 len, const u8 *sender,
+				  int rssi, u32 channel, u64 tsf);
+
+/*
+ * esp32s31-radio.c: state of the Wi-Fi library, shared by /proc/s31radio and
+ * the cfg80211 driver. s31r_lock serialises every call into the payload that
+ * changes it; the functions below must be called with it held, from a radio
+ * task (s31k_run).
+ */
+#define S31R_EVENT_SCAN_DONE	1
+#define S31R_EVENT_STA_START	2
+#define S31R_EVENT_STA_STOP	3
+extern struct mutex s31r_lock;
+extern bool s31r_wifi_inited, s31r_wifi_started;
+int s31r_wifi_up(void);
+int s31r_wifi_down(void);
+
+/* esp32s31-radio-cfg80211.c */
+#ifdef CONFIG_ESP32S31_RADIO_CFG80211
+int s31c_init(void);
+bool s31c_is_up(void);
+void s31c_stat(void);
+int s31c_set(const char *what, int val);
+#else
+static inline int s31c_init(void) { return 0; }
+static inline bool s31c_is_up(void) { return false; }
+static inline void s31c_stat(void) { }
+static inline int s31c_set(const char *what, int val) { return -EOPNOTSUPP; }
+#endif
 
 /*
  * Imported by the payload (tools/radio-payload/glue/s31_kernel.h in the board
@@ -73,6 +109,8 @@ void s31k_get_random(void *buf, u32 len);
 int s31k_event_post(const char *base, int id, void *data, u32 size);
 void s31k_panic(const char *what, const char *file, int line) __noreturn;
 void s31k_note(const char *what, u32 a, u32 b);
+void s31k_scan_frame(u32 type, const u8 *frame, u32 len, const u8 *sender,
+		     int rssi, u32 channel, u32 tsf_lo, u32 tsf_hi);
 
 /* Entry points of the payload (ILP32F code, integer arguments only). */
 struct s31w_ap {
@@ -89,6 +127,35 @@ int s31w_start(void);
 int s31w_stop(void);
 int s31w_scan(int *count);
 int s31w_scan_get(struct s31w_ap *out, int max);
+/* Stage 3. Layouts match tools/radio-payload/glue/s31_glue.c. */
+struct s31w_scan_req {
+	u8 ssid[33];		/* NUL terminated; empty: wildcard */
+	u8 passive;
+	u8 frames;		/* deliver beacons and probe responses */
+	u8 pad;
+	u32 chan_bitmap;	/* bit n: channel n; 0: every allowed channel */
+};
+
+struct s31w_rec {
+	u8 bssid[6];
+	u8 ssid[32];
+	u8 ssid_len;
+	u8 channel;
+	u8 second;		/* 0 none, 1 above, 2 below */
+	s8 rssi;
+	u8 authmode;		/* wifi_auth_mode_t */
+	u8 pairwise;		/* wifi_cipher_type_t */
+	u8 group;
+	u8 phy;			/* bit 0 11b, 1 11g, 2 11n, 3 11ax, 4 WPS */
+};
+
+int s31w_efuse_mac(u8 *mac);
+int s31w_get_mac(u8 *mac);
+int s31w_get_country(u8 *out);
+int s31w_scan_begin(const struct s31w_scan_req *req);
+int s31w_scan_stop(void);
+int s31w_scan_end(void);
+int s31w_scan_records(struct s31w_rec *out, int max, int *total);
 int s31w_phy_enable(int cpu_mhz);
 int s31w_phy_disable(void);
 

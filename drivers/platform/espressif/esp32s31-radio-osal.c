@@ -1310,6 +1310,7 @@ void s31k_get_random(void *buf, u32 len)
 }
 
 static unsigned long s31k_events;
+static u32 s31k_event_w0[BITS_PER_LONG];
 static DECLARE_WAIT_QUEUE_HEAD(s31k_event_wq);
 
 int s31k_event_post(const char *base, int id, void *data, u32 size)
@@ -1319,10 +1320,66 @@ int s31k_event_post(const char *base, int id, void *data, u32 size)
 	if (data && size >= 4)
 		memcpy(&w0, data, 4);
 	pr_info("event %s id %d, %u bytes, first word %08x\n", base ? base : "?", id, size, w0);
-	if (id >= 0 && id < BITS_PER_LONG)
+	if (id >= 0 && id < BITS_PER_LONG) {
+		s31k_event_w0[id] = w0;
 		set_bit(id, &s31k_events);
+	}
 	wake_up_all(&s31k_event_wq);
 	return 0;
+}
+
+/* First data word of the last event with this id (scan done: its status). */
+u32 s31k_event_word(int id)
+{
+	return s31k_event_w0[id];
+}
+
+/*
+ * Wait for an event or for a bit that somebody else sets (and then calls
+ * s31k_event_kick). 0: the event came, 1: the bit, -ETIMEDOUT: neither.
+ */
+int s31k_wait_event_or(int id, unsigned long *word, int bit, unsigned int timeout_ms)
+{
+	long left;
+
+	left = wait_event_timeout(s31k_event_wq,
+				  test_bit(id, &s31k_events) || test_bit(bit, word),
+				  msecs_to_jiffies(timeout_ms));
+	if (test_bit(id, &s31k_events))
+		return 0;
+	return left ? 1 : -ETIMEDOUT;
+}
+
+void s31k_event_kick(void)
+{
+	wake_up_all(&s31k_event_wq);
+}
+
+/* Beacons and probe responses from the payload, for the cfg80211 driver. */
+void (*s31k_scan_frame_cb)(u32 type, const u8 *frame, u32 len, const u8 *sender,
+			   int rssi, u32 channel, u64 tsf);
+
+void s31k_scan_frame(u32 type, const u8 *frame, u32 len, const u8 *sender,
+		     int rssi, u32 channel, u32 tsf_lo, u32 tsf_hi)
+{
+	void (*cb)(u32, const u8 *, u32, const u8 *, int, u32, u64);
+
+	cb = READ_ONCE(s31k_scan_frame_cb);
+	if (cb)
+		cb(type, frame, len, sender, rssi, channel, (u64)tsf_hi << 32 | tsf_lo);
+}
+
+int s31k_radio_cpu(void)
+{
+	return s31k_cpu;
+}
+
+/* Bytes of the SRAM pool in use, and bytes of kmalloc fallback memory live. */
+void s31k_mem(u32 *sram_used, u32 *sram_peak, u32 *km_live)
+{
+	*sram_used = S31K_SRAM_SIZE - gen_pool_avail(s31k_pool);
+	*sram_peak = atomic_read(&s31k_sram_peak);
+	*km_live = atomic_read(&s31k_km_bytes);
 }
 
 void s31k_event_clear(int id)
