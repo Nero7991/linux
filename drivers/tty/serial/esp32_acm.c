@@ -24,6 +24,7 @@
 #define USB_SERIAL_JTAG_EP1_CONF_REG	0x04
 #define USB_SERIAL_JTAG_WR_DONE				BIT(0)
 #define USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE		BIT(1)
+#define USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL	BIT(2)
 #define USB_SERIAL_JTAG_INT_ST_REG	0x0c
 #define USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ST	BIT(2)
 #define USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ST		BIT(3)
@@ -33,8 +34,6 @@
 #define USB_SERIAL_JTAG_INT_CLR_REG	0x14
 #define USB_SERIAL_JTAG_IN_EP1_ST_REG	0x2c
 #define USB_SERIAL_JTAG_IN_EP1_WR_ADDR			GENMASK(8, 2)
-#define USB_SERIAL_JTAG_OUT_EP1_ST_REG	0x3c
-#define USB_SERIAL_JTAG_OUT_EP1_REC_DATA_CNT		GENMASK(22, 16)
 
 static const struct of_device_id esp32s3_acm_dt_ids[] = {
 	{
@@ -51,6 +50,14 @@ static struct uart_port *esp32s3_acm_ports[UART_NR];
  * console output is dropped instead of waiting for every character.
  */
 static bool esp32s3_acm_stalled[UART_NR];
+
+/*
+ * Set while the tty layer cannot take more input. The receive interrupt is
+ * off and received bytes stay in the hardware FIFO, which makes the device
+ * answer the host's next OUT packet with NAK: the host waits instead of the
+ * bytes being dropped. Protected by the port lock.
+ */
+static bool esp32s3_acm_throttled[UART_NR];
 
 static void esp32s3_acm_write(struct uart_port *port, unsigned long reg, u32 v)
 {
@@ -76,11 +83,10 @@ static u32 esp32s3_acm_tx_fifo_cnt(struct uart_port *port)
 	return FIELD_GET(USB_SERIAL_JTAG_IN_EP1_WR_ADDR, status);
 }
 
-static u32 esp32s3_acm_rx_fifo_cnt(struct uart_port *port)
+static bool esp32s3_acm_rx_avail(struct uart_port *port)
 {
-	u32 status = esp32s3_acm_read(port, USB_SERIAL_JTAG_OUT_EP1_ST_REG);
-
-	return FIELD_GET(USB_SERIAL_JTAG_OUT_EP1_REC_DATA_CNT, status);
+	return esp32s3_acm_read(port, USB_SERIAL_JTAG_EP1_CONF_REG) &
+		USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL;
 }
 
 /* return TIOCSER_TEMT when transmitter is not busy */
@@ -107,27 +113,80 @@ static void esp32s3_acm_stop_tx(struct uart_port *port)
 	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG, int_ena);
 }
 
-static void esp32s3_acm_rxint(struct uart_port *port)
+/*
+ * Move what is in the receive FIFO to the tty. Called with the port lock
+ * held. Returns true when something was moved; the caller then pushes the
+ * flip buffer after dropping the lock.
+ */
+static bool esp32s3_acm_rx_chars(struct uart_port *port)
 {
 	struct tty_port *tty_port = &port->state->port;
-	u32 rx_fifo_cnt = esp32s3_acm_rx_fifo_cnt(port);
-	unsigned long flags;
-	u32 i;
+	bool moved = false;
 
-	if (!rx_fifo_cnt)
-		return;
-
-	spin_lock_irqsave(&port->lock, flags);
-
-	for (i = 0; i < rx_fifo_cnt; ++i) {
+	/*
+	 * Read for as long as the FIFO says it holds data, like ESP-IDF's
+	 * driver does, not for the length of the last packet: after a
+	 * throttle the FIFO content and that length need not match.
+	 */
+	while (!esp32s3_acm_throttled[port->line] && esp32s3_acm_rx_avail(port)) {
 		u32 rx = esp32s3_acm_read(port, USB_SERIAL_JTAG_EP1_REG);
 
 		++port->icount.rx;
-		tty_insert_flip_char(tty_port, rx, TTY_NORMAL);
+		if (!tty_insert_flip_char(tty_port, rx, TTY_NORMAL))
+			++port->icount.buf_overrun;
+		moved = true;
 	}
-	spin_unlock_irqrestore(&port->lock, flags);
+	return moved;
+}
 
-	tty_flip_buffer_push(tty_port);
+static void esp32s3_acm_rxint(struct uart_port *port)
+{
+	unsigned long flags;
+	bool moved;
+
+	uart_port_lock_irqsave(port, &flags);
+	moved = esp32s3_acm_rx_chars(port);
+	uart_port_unlock_irqrestore(port, flags);
+
+	if (moved)
+		tty_flip_buffer_push(&port->state->port);
+}
+
+/*
+ * The line discipline's buffer is full (a reader slower than the host).
+ * Without this the bytes kept coming, piled up in the tty flip buffer and
+ * were dropped without a trace once that reached its limit.
+ */
+static void esp32s3_acm_throttle(struct uart_port *port)
+{
+	unsigned long flags;
+	u32 int_ena;
+
+	uart_port_lock_irqsave(port, &flags);
+	esp32s3_acm_throttled[port->line] = true;
+	int_ena = esp32s3_acm_read(port, USB_SERIAL_JTAG_INT_ENA_REG);
+	int_ena &= ~USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ENA;
+	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG, int_ena);
+	uart_port_unlock_irqrestore(port, flags);
+}
+
+static void esp32s3_acm_unthrottle(struct uart_port *port)
+{
+	unsigned long flags;
+	bool moved;
+	u32 int_ena;
+
+	uart_port_lock_irqsave(port, &flags);
+	esp32s3_acm_throttled[port->line] = false;
+	int_ena = esp32s3_acm_read(port, USB_SERIAL_JTAG_INT_ENA_REG);
+	int_ena |= USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ENA;
+	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG, int_ena);
+	/* The packet that was held back raised its interrupt long ago. */
+	moved = esp32s3_acm_rx_chars(port);
+	uart_port_unlock_irqrestore(port, flags);
+
+	if (moved)
+		tty_flip_buffer_push(&port->state->port);
 }
 
 static void esp32s3_acm_push(struct uart_port *port)
@@ -235,6 +294,7 @@ static int esp32s3_acm_startup(struct uart_port *port)
 {
 	int ret;
 
+	esp32s3_acm_throttled[port->line] = false;
 	ret = request_irq(port->irq, esp32s3_acm_int, 0, DRIVER_NAME, port);
 	if (ret)
 		return ret;
@@ -276,7 +336,7 @@ static void esp32s3_acm_poll_put_char(struct uart_port *port, unsigned char c)
 
 static int esp32s3_acm_poll_get_char(struct uart_port *port)
 {
-	if (esp32s3_acm_rx_fifo_cnt(port))
+	if (esp32s3_acm_rx_avail(port))
 		return esp32s3_acm_read(port, USB_SERIAL_JTAG_EP1_REG);
 	else
 		return NO_POLL_CHAR;
@@ -290,6 +350,8 @@ static const struct uart_ops esp32s3_acm_pops = {
 	.stop_tx	= esp32s3_acm_stop_tx,
 	.start_tx	= esp32s3_acm_start_tx,
 	.stop_rx	= esp32s3_acm_stop_rx,
+	.throttle	= esp32s3_acm_throttle,
+	.unthrottle	= esp32s3_acm_unthrottle,
 	.startup	= esp32s3_acm_startup,
 	.shutdown	= esp32s3_acm_shutdown,
 	.set_termios	= esp32s3_acm_set_termios,
@@ -427,6 +489,13 @@ static int esp32s3_acm_probe(struct platform_device *pdev)
 	port->flags = UPF_BOOT_AUTOCONF;
 	port->has_sysrq = 1;
 	port->fifosize = ESP32S3_ACM_TX_FIFO_SIZE;
+	/*
+	 * SYNC_FIFO: the serial core calls throttle() and unthrottle() whatever
+	 * the termios flags are. AUTOXOFF: with IXOFF set it does not send
+	 * XOFF/XON characters to the host on top of that; USB has its own flow
+	 * control and the host side of a console does not act on them.
+	 */
+	port->status |= UPSTAT_SYNC_FIFO | UPSTAT_AUTOXOFF;
 
 	esp32s3_acm_ports[port->line] = port;
 
