@@ -20,6 +20,23 @@
 #include <linux/printk.h>
 #include <asm/dma-noncoherent.h>
 #include <asm/sbi.h>
+#include <linux/ktime.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/mm.h>
+#include <linux/gfp.h>
+#include <linux/highmem.h>
+#include <asm/tlbflush.h>
+
+/* DEBUG: per-function call counts and accumulated time of the cache ecalls. */
+static u64 s31_dbg_calls[8], s31_dbg_ns[8];
+static inline void s31_dbg_acct(unsigned long func, u64 t0)
+{
+	if (func < 8) {
+		s31_dbg_calls[func]++;
+		s31_dbg_ns[func] += ktime_get_ns() - t0;
+	}
+}
 
 /* Vendor ecall funcids — must match platform.c::s31_vendor_ext_provider. */
 #define S31_SBI_CACHE_WBACK		0
@@ -44,8 +61,11 @@ static unsigned long esp32s31_cache_extid(void)
 
 static void esp32s31_cache_op(unsigned long func, phys_addr_t paddr, size_t size)
 {
+	u64 t0 = ktime_get_ns();
+
 	sbi_ecall(esp32s31_cache_extid(), func, (unsigned long)paddr,
 		  (unsigned long)size, 0, 0, 0, 0);
+	s31_dbg_acct(func, t0);
 }
 
 /*
@@ -57,7 +77,10 @@ static void esp32s31_cache_op(unsigned long func, phys_addr_t paddr, size_t size
  */
 void esp32s31_flush_icache(void)
 {
+	u64 t0 = ktime_get_ns();
+
 	sbi_ecall(esp32s31_cache_extid(), S31_SBI_ICACHE_SYNC, 0, 0, 0, 0, 0, 0);
+	s31_dbg_acct(S31_SBI_ICACHE_SYNC, t0);
 }
 
 /*
@@ -115,3 +138,46 @@ static int __init esp32s31_cache_init(void)
 	return 0;
 }
 arch_initcall(esp32s31_cache_init);
+
+/* DEBUG: /proc/s31cache shows the counters; boot-time primitive timings. */
+static int s31_dbg_show(struct seq_file *m, void *v)
+{
+	static const char * const n[] = { "wback", "inval", "wback_inval",
+					  "icache_sync_all", "icache_sync_range" };
+	int i;
+
+	for (i = 0; i < 5; i++)
+		seq_printf(m, "%-18s calls %llu total_us %llu\n", n[i],
+			   s31_dbg_calls[i], div_u64(s31_dbg_ns[i], 1000));
+	return 0;
+}
+
+#define S31_T(name, n, body) do { \
+	u64 t0 = ktime_get_ns(); int i; \
+	for (i = 0; i < (n); i++) { body; } \
+	pr_info("probe: %-28s %6u ns/op\n", name, \
+		(unsigned int)div_u64(ktime_get_ns() - t0, (n))); \
+} while (0)
+
+static int __init s31_dbg_init(void)
+{
+	struct page *pg = alloc_page(GFP_KERNEL);
+	void *va = page_address(pg);
+
+	proc_create_single("s31cache", 0444, NULL, s31_dbg_show);
+	S31_T("sbi ecall (get spec version)", 1000, sbi_ecall(SBI_EXT_BASE, SBI_EXT_BASE_GET_SPEC_VERSION, 0, 0, 0, 0, 0, 0));
+	S31_T("local_flush_tlb_all", 1000, local_flush_tlb_all());
+	S31_T("local_flush_tlb_page", 1000, local_flush_tlb_page((unsigned long)va));
+	S31_T("icache_sync_range 4K", 200, esp32s31_flush_icache_range(page_to_phys(pg), PAGE_SIZE));
+	S31_T("icache_sync_all", 20, esp32s31_flush_icache());
+	S31_T("fence.i", 1000, asm volatile ("fence.i" ::: "memory"));
+	S31_T("clear_page", 200, clear_page(va));
+	S31_T("alloc_page+free", 1000, { struct page *p = alloc_page(GFP_KERNEL); __free_page(p); });
+	S31_T("kmalloc(128)+kfree", 1000, { void *p = kmalloc(128, GFP_KERNEL); kfree(p); });
+	S31_T("ktime_get_ns", 1000, ktime_get_ns());
+	__free_page(pg);
+	memset(s31_dbg_calls, 0, sizeof(s31_dbg_calls));
+	memset(s31_dbg_ns, 0, sizeof(s31_dbg_ns));
+	return 0;
+}
+late_initcall(s31_dbg_init);
