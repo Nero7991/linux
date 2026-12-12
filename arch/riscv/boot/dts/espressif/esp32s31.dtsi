@@ -258,6 +258,44 @@
 		};
 
 		/*
+		 * PMU. The temperature sensor driver uses the power and reset
+		 * bits of the analog I2C slave that holds its range register.
+		 */
+		pmu: syscon@20704000 {
+			compatible = "esp,esp32s31-pmu", "syscon";
+			reg = <0x20704000 0x400>;
+		};
+
+		/* LP_PERI_CLKRST. Clock gates and resets of the LP peripherals. */
+		lp_peri_clkrst: syscon@20710000 {
+			compatible = "esp,esp32s31-lp-peri-clkrst", "syscon";
+			reg = <0x20710000 0x100>;
+		};
+
+		/* MODEM_LPCON. Holds the clock gate of the analog I2C master. */
+		modem_lpcon: syscon@2010f000 {
+			compatible = "esp,esp32s31-modem-lpcon", "syscon";
+			reg = <0x2010f000 0x100>;
+		};
+
+		/*
+		 * On-chip temperature sensor. The second window is the analog
+		 * I2C master, through which the range register is reached; the
+		 * radio libraries use that master too, so it is not a bus node
+		 * of its own.
+		 */
+		tsens: temperature-sensor@20818000 {
+			compatible = "esp,esp32s31-tsens";
+			reg = <0x20818000 0x30>, <0x2010f800 0x40>;
+			reg-names = "tsens", "regi2c";
+			esp,lp-peri-clkrst = <&lp_peri_clkrst>;
+			esp,pmu = <&pmu>;
+			esp,modem-lpcon = <&modem_lpcon>;
+			esp,efuse = <&efuse>;
+			#thermal-sensor-cells = <0>;
+		};
+
+		/*
 		 * HP_ALIVE_SYS. Carries the USB OTG-HS PHY glue -- the PLL and
 		 * suspend forcing, and the D+/D- pulldowns -- among unrelated
 		 * always-on control, so it is a shared syscon rather than a
