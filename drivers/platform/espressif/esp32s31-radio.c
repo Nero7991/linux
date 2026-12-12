@@ -419,7 +419,7 @@ static int s31r_phy(char *args)
  *   echo "wifi init [srxN] [drxN]" > ...  coex + esp_wifi_init_internal
  *   echo "wifi start"            > ...  station mode, esp_wifi_start, wait
  *                                        for WIFI_EVENT_STA_START
- *   echo "wifi scan"             > ...  blocking scan, print the results
+ *   echo "wifi scan [xN]"        > ...  blocking scan, print the results
  *   echo "wifi stop"             > ...  esp_wifi_stop
  *   echo "wifi stat"             > ...  heap, tasks, interrupts, timers
  *   echo "wifi all"              > ...  init, start, scan
@@ -507,7 +507,7 @@ static int s31r_wifi_scan(void)
 
 static int s31r_wifi(char *args)
 {
-	int srx = 0, drx = 0, r;
+	int srx = 0, drx = 0, repeat = 1, r;
 	char *tok, *sub = NULL;
 
 	while ((tok = strsep(&args, " \t\n")) != NULL) {
@@ -516,6 +516,8 @@ static int s31r_wifi(char *args)
 		if (!strncmp(tok, "srx", 3) && !kstrtoint(tok + 3, 0, &srx))
 			continue;
 		if (!strncmp(tok, "drx", 3) && !kstrtoint(tok + 3, 0, &drx))
+			continue;
+		if (tok[0] == 'x' && !kstrtoint(tok + 1, 0, &repeat))
 			continue;
 		if (!sub)
 			sub = tok;
@@ -526,8 +528,11 @@ static int s31r_wifi(char *args)
 		return s31r_wifi_init(srx, drx);
 	if (!strcmp(sub, "start"))
 		return s31r_wifi_start();
-	if (!strcmp(sub, "scan"))
-		return s31r_wifi_scan();
+	if (!strcmp(sub, "scan")) {
+		for (r = 0; !r && repeat-- > 0; )
+			r = s31r_wifi_scan();
+		return r;
+	}
 	if (!strcmp(sub, "stop")) {
 		r = s31w_stop();
 		pr_info("wifi: stop returned %d (0x%x)\n", r, r);
