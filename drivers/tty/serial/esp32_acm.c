@@ -201,8 +201,18 @@ static irqreturn_t esp32s3_acm_int(int irq, void *dev_id)
 
 	if (status & USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ST)
 		esp32s3_acm_rxint(port);
-	if (status & USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ST)
+	if (status & USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ST) {
+		/*
+		 * The transmit buffer is also drained from start_tx(), which the
+		 * serial core calls with the port lock held, possibly on another
+		 * CPU. Without the lock here both sides move the buffer's read
+		 * index; once it passes the write index the whole buffer is sent
+		 * again and again.
+		 */
+		uart_port_lock(port);
 		esp32s3_acm_txint(port);
+		uart_port_unlock(port);
+	}
 
 	return IRQ_RETVAL(status);
 }
