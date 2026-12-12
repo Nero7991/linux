@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# esp32s31-radio-payload.o is copied from esp32s31-radio-payload.o_shipped,
+# an untracked prebuilt (see Kconfig help).
+obj-$(CONFIG_ESP32S31_RADIO)	+= esp32s31-radio.o esp32s31-radio-call.o \
+				   esp32s31-radio-payload.o
