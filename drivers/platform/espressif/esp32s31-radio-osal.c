@@ -302,6 +302,13 @@ static unsigned long s31k_timeout(u32 ticks)
 	return msecs_to_jiffies(ticks * S31K_TICK_MS);
 }
 
+/*
+ * The waits below sleep in TASK_IDLE: a radio task that waits for work is
+ * not load, and TASK_UNINTERRUPTIBLE would count each of them into the load
+ * average for ever. Not TASK_INTERRUPTIBLE: the same helpers run in a
+ * process that writes to /proc/s31radio, where a signal must not cut a
+ * library wait short.
+ */
 static bool s31k_atomic(void)
 {
 	return in_interrupt() || irqs_disabled();
@@ -317,7 +324,7 @@ void s31k_task_delay(u32 ticks)
 		cond_resched();
 		return;
 	}
-	schedule_timeout_uninterruptible(s31k_timeout(ticks));
+	schedule_timeout_idle(s31k_timeout(ticks));
 }
 
 /*
@@ -398,10 +405,10 @@ int s31k_sem_take(void *sem, u32 ticks)
 		return 0;
 	to = s31k_timeout(ticks);
 	if (to == MAX_SCHEDULE_TIMEOUT) {
-		wait_event(s->wq, s31k_sem_try(s));
+		wait_event_idle(s->wq, s31k_sem_try(s));
 		return 1;
 	}
-	return wait_event_timeout(s->wq, s31k_sem_try(s), to) ? 1 : 0;
+	return wait_event_idle_timeout(s->wq, s31k_sem_try(s), to) ? 1 : 0;
 }
 
 int s31k_sem_give(void *sem)
@@ -574,10 +581,10 @@ int s31k_queue_send(void *queue, const void *item, u32 ticks, int front)
 	if (!ok && ticks && !s31k_atomic()) {
 		to = s31k_timeout(ticks);
 		if (to == MAX_SCHEDULE_TIMEOUT) {
-			wait_event(q->wr, s31k_queue_put(q, item, front));
+			wait_event_idle(q->wr, s31k_queue_put(q, item, front));
 			ok = true;
 		} else {
-			ok = wait_event_timeout(q->wr, s31k_queue_put(q, item, front), to);
+			ok = wait_event_idle_timeout(q->wr, s31k_queue_put(q, item, front), to);
 		}
 	}
 	if (ok)
@@ -597,10 +604,10 @@ int s31k_queue_recv(void *queue, void *item, u32 ticks)
 	if (!ok && ticks && !s31k_atomic()) {
 		to = s31k_timeout(ticks);
 		if (to == MAX_SCHEDULE_TIMEOUT) {
-			wait_event(q->rd, s31k_queue_get(q, item));
+			wait_event_idle(q->rd, s31k_queue_get(q, item));
 			ok = true;
 		} else {
-			ok = wait_event_timeout(q->rd, s31k_queue_get(q, item), to);
+			ok = wait_event_idle_timeout(q->rd, s31k_queue_get(q, item), to);
 		}
 	}
 	if (ok)
@@ -689,9 +696,9 @@ u32 s31k_evg_wait(void *evg, u32 bits, int clear, int all, u32 ticks)
 	if (s31k_evg_check(e, bits, clear, all, &v) || !ticks || s31k_atomic())
 		return v;
 	if (to == MAX_SCHEDULE_TIMEOUT)
-		wait_event(e->wq, s31k_evg_check(e, bits, clear, all, &v));
+		wait_event_idle(e->wq, s31k_evg_check(e, bits, clear, all, &v));
 	else
-		wait_event_timeout(e->wq, s31k_evg_check(e, bits, clear, all, &v), to);
+		wait_event_idle_timeout(e->wq, s31k_evg_check(e, bits, clear, all, &v), to);
 	return v;
 }
 
@@ -841,8 +848,8 @@ static long s31k_timer_thread(void *unused)
 	void *arg;
 
 	for (;;) {
-		wait_event(s31k_timer_wq, !list_empty(&s31k_timer_fire) ||
-					  !list_empty(&s31k_timer_dead));
+		wait_event_idle(s31k_timer_wq, !list_empty(&s31k_timer_fire) ||
+					       !list_empty(&s31k_timer_dead));
 		raw_spin_lock_irq(&s31k_timer_lock);
 		t = list_first_entry_or_null(&s31k_timer_dead, struct s31k_timer, node);
 		if (t && !t->running) {
