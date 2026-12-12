@@ -17,3 +17,13 @@ config ESP32S31_RADIO
 	  ranges into every page table and keeps user mappings out of them.
 
 	  If unsure, say N.
+
+config ESP32S31_RADIO_CFG80211
+	bool "ESP32-S31 radio: cfg80211 station interface (scan only)"
+	depends on ESP32S31_RADIO && CFG80211=y
+	default y
+	help
+	  Registers the radio with cfg80211 as a fullmac device: one wiphy and
+	  one station interface, wlan0. Bringing wlan0 up initialises and starts
+	  Espressif's Wi-Fi library, "iw dev wlan0 scan" scans through it.
+	  Connecting is not implemented and frames given to wlan0 are dropped.
