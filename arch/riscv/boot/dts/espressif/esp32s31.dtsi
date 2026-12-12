@@ -85,7 +85,12 @@
 			compatible = "shared-dma-pool";
 			linux,dma-default;
 			no-map;
-			reg = <0x2f030000 0x40000>;
+			/*
+			 * 128 KiB, was 256 KiB (0x40000). The radio driver's heap
+			 * uses internal SRAM 0x2f050000..0x2f070000 (the radio
+			 * libraries need memory at fixed physical addresses).
+			 */
+			reg = <0x2f030000 0x20000>;
 		};
 	};
 
