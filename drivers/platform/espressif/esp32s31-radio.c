@@ -12,12 +12,15 @@
  *   echo "clk [nopmu] [noswitch] [nowifipwr]" > ...
  *                               modem clock setup ESP-IDF does before PHY init
  *   echo "ver"         > ...    print the PHY library version string
- *   echo "phy [MODE] [kstack|kmstack] [kmcal] [xN]" > ...
+ *   echo "phy [MODE] [kstack|kmstack] [kmcal] [xN] [fresh]" > ...
  *                               run register_chipv7_phy (MODE 2 = full cal),
  *                               N times; stack and calibration data default
  *                               to internal SRAM, the options move them to
- *                               the thread stack or kmalloc memory (PSRAM)
+ *                               the thread stack or kmalloc memory (PSRAM);
+ *                               "fresh" restores the payload's memory before
+ *                               each call so that every call calibrates
  *   cat /proc/s31radio_cal      calibration data of the last run
+ *   echo "ftest"       > ...    execute one F instruction, report sstatus.FS
  *   echo "pc"          > ...    program counter and stack pointer of both
  *                               cores from the SoC bus monitor (works while
  *                               a core is stuck inside the PHY call)
@@ -86,6 +89,10 @@
 /* Entry points of the payload object (ILP32F code, integer arguments only). */
 int register_chipv7_phy(const void *init_data, void *cal_data, int mode);
 char *get_phy_version_str(void);
+
+/* Writable state of the payload (tools/radio-payload/sections.lds). */
+extern char s31r_payload_data_start[], s31r_payload_data_end[];
+extern char s31r_payload_bss_start[], s31r_payload_bss_end[];
 
 long s31r_call_on_stack(void *fn, long a0, long a1, long a2, void *stack_top);
 
@@ -212,6 +219,36 @@ static enum hrtimer_restart s31r_wd_fn(struct hrtimer *t)
 	return HRTIMER_RESTART;
 }
 
+/*
+ * ---- start over: put the payload's memory back as it was at boot ----
+ *
+ * register_chipv7_phy only calibrates on its first call. To exercise the full
+ * path repeatedly, restore the payload's .data, clear its .bss and restore the
+ * two ROM PHY pointers in internal SRAM (rom_phyFuns, phy_param_rom).
+ * Hardware state is not reset.
+ */
+
+#define ROM_PHY_VARS		0x2f07fc3c
+
+static void *s31r_data_snap;
+static u32 s31r_rom_vars_snap[2];
+static bool s31r_rom_vars_valid;
+
+static void s31r_payload_fresh(void)
+{
+	if (!s31r_rom_vars_valid) {
+		s31r_rom_vars_snap[0] = rd(ROM_PHY_VARS);
+		s31r_rom_vars_snap[1] = rd(ROM_PHY_VARS + 4);
+		s31r_rom_vars_valid = true;
+		return;		/* first use: memory is still pristine */
+	}
+	memcpy(s31r_payload_data_start, s31r_data_snap,
+	       s31r_payload_data_end - s31r_payload_data_start);
+	memset(s31r_payload_bss_start, 0, s31r_payload_bss_end - s31r_payload_bss_start);
+	wr(ROM_PHY_VARS, s31r_rom_vars_snap[0]);
+	wr(ROM_PHY_VARS + 4, s31r_rom_vars_snap[1]);
+}
+
 /* ---- commands ---- */
 
 /*
@@ -279,9 +316,9 @@ static void s31r_modem_clk(const char *opt)
 static int s31r_phy(char *args)
 {
 	enum { ST_SRAM, ST_THREAD, ST_KMALLOC } st = ST_SRAM;
-	bool kmcal = false;
+	bool kmcal = false, fresh = false;
 	void *km_stack = NULL, *km_cal = NULL, *cal, *stack_top = NULL;
-	int mode = 2, ret, repeat = 1, i;
+	int mode = 2, ret, repeat = 1, i, j, nonzero;
 	unsigned long status, status_after;
 	char *tok;
 	ktime_t t0, t1;
@@ -295,6 +332,8 @@ static int s31r_phy(char *args)
 			st = ST_KMALLOC;
 		else if (!strcmp(tok, "kmcal"))
 			kmcal = true;
+		else if (!strcmp(tok, "fresh"))
+			fresh = true;
 		else if (!strncmp(tok, "cpu", 3))
 			continue;
 		else if (tok[0] == 'x' && !kstrtoint(tok + 1, 0, &repeat))
@@ -331,9 +370,15 @@ static int s31r_phy(char *args)
 		raw_smp_processor_id());
 
 
+	/* The first call of a boot always records the ROM pointers. */
+	if (!s31r_rom_vars_valid)
+		s31r_payload_fresh();
+
 	for (i = 0; i < repeat; i++) {
 		if (i)
 			memset(cal, 0, S31R_CAL_SIZE);
+		if (fresh)
+			s31r_payload_fresh();
 
 		/* ROM code may use F registers; nothing else in this kernel does. */
 		csr_set(CSR_SSTATUS, SR_FS_INITIAL);
@@ -351,15 +396,20 @@ static int s31r_phy(char *args)
 
 		s31r_wd_left = 0;
 		memcpy(s31r_last_cal, cal, S31R_CAL_SIZE);
+		nonzero = 0;
+		for (j = 12; j < S31R_CAL_SIZE; j++)
+			nonzero += !!((u8 *)cal)[j];
 
 		/* Bytes 4..11 of the calibration data hold the MAC address: not logged. */
-		pr_info("phy: register_chipv7_phy returned %d after %lld us (sstatus before %08lx after %08lx)\n",
-			ret, ktime_us_delta(t1, t0), status, status_after);
-		pr_info("phy: cal[0..3]=%*ph cal[12..27]=%*ph crc32(cal[12..])=%08x\n",
-			4, cal, 16, cal + 12, crc32_le(~0, cal + 12, S31R_CAL_SIZE - 12));
-		pr_info("phy: after: ana_pll_ctrl0=%08x rf_pwc=%08x wifi_bb_cfg=%08x i2c_ana_mst[0]=%08x\n",
-			rd(HP_SYS_CLKRST + 0x174), rd(PMU + 0x184), rd(MODEM_SYSCON + 0x18),
-			rd(I2C_ANA_MST));
+		pr_info("phy: #%d register_chipv7_phy returned %d after %lld us (sstatus before %08lx after %08lx)\n",
+			i + 1, ret, ktime_us_delta(t1, t0), status, status_after);
+		pr_info("phy: #%d cal[0..3]=%*ph cal[12..27]=%*ph nonzero=%d crc32(cal[12..])=%08x\n",
+			i + 1, 4, cal, 16, cal + 12, nonzero,
+			crc32_le(~0, cal + 12, S31R_CAL_SIZE - 12));
+		if (i == 0 || i == repeat - 1)
+			pr_info("phy: after: ana_pll_ctrl0=%08x rf_pwc=%08x wifi_bb_cfg=%08x i2c_ana_mst[0]=%08x\n",
+				rd(HP_SYS_CLKRST + 0x174), rd(PMU + 0x184),
+				rd(MODEM_SYSCON + 0x18), rd(I2C_ANA_MST));
 	}
 
 	kfree(km_stack);
@@ -408,6 +458,23 @@ static int s31r_exec(char *line)
 	}
 	if (!strcmp(cmd, "phy"))
 		return s31r_phy(line);
+	if (!strcmp(cmd, "ftest")) {
+		/*
+		 * Does this core have F, and does it track sstatus.FS? Executes
+		 * fmv.w.x ft0, zero with FS = Initial. An illegal instruction
+		 * oops here means no usable F extension in S-mode.
+		 */
+		unsigned long before, after;
+
+		csr_set(CSR_SSTATUS, SR_FS_INITIAL);
+		before = csr_read(CSR_SSTATUS);
+		asm volatile(".word 0xf0000053");
+		after = csr_read(CSR_SSTATUS);
+		csr_clear(CSR_SSTATUS, SR_FS);
+		pr_info("ftest: fmv.w.x executed, sstatus before %08lx after %08lx (FS %lu -> %lu)\n",
+			before, after, (before >> 13) & 3, (after >> 13) & 3);
+		return 0;
+	}
 	return -EINVAL;
 }
 
@@ -572,6 +639,8 @@ static int __init s31r_init(void)
 	if (!proc_create("s31radio", 0600, NULL, &s31r_proc_ops))
 		return -ENOMEM;
 	proc_create_single("s31radio_cal", 0400, NULL, s31r_cal_show);
+	s31r_data_snap = kmemdup(s31r_payload_data_start,
+				 s31r_payload_data_end - s31r_payload_data_start, GFP_KERNEL);
 	return 0;
 }
 late_initcall(s31r_init);
