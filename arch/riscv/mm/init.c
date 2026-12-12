@@ -1405,6 +1405,8 @@ static void __init setup_vm_final(void)
 			   PGDIR_SIZE, PAGE_KERNEL);	/* modem, HP peripherals */
 	create_pgd_mapping(swapper_pg_dir, 0x20400000, 0x20400000,
 			   PGDIR_SIZE, PAGE_KERNEL);	/* clocks, PMU, eFuse */
+	create_pgd_mapping(swapper_pg_dir, 0x20800000, 0x20800000,
+			   PGDIR_SIZE, PAGE_KERNEL);	/* LP peripherals, TSENS */
 	create_pgd_mapping(swapper_pg_dir, 0x2c000000, 0x2c000000,
 			   PGDIR_SIZE, PAGE_KERNEL);	/* cache registers */
 	create_pgd_mapping(swapper_pg_dir, 0x2f000000, 0x2f000000,
