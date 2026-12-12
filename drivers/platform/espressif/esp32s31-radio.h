@@ -30,6 +30,10 @@ void s31k_mem(u32 *sram_used, u32 *sram_peak, u32 *km_live);
 extern void (*s31k_scan_frame_cb)(u32 type, const u8 *frame, u32 len, const u8 *sender,
 				  int rssi, u32 channel, u64 tsf);
 
+extern void (*s31k_sta_event_cb)(u32 connected, const u8 *bssid, u32 channel, u32 reason,
+				 int rssi, u32 aid);
+extern void (*s31k_sta_rx_cb)(const u8 *frame, u32 len);
+
 /*
  * esp32s31-radio.c: state of the Wi-Fi library, shared by /proc/s31radio and
  * the cfg80211 driver. s31r_lock serialises every call into the payload that
@@ -112,6 +116,10 @@ void s31k_note(const char *what, u32 a, u32 b);
 void s31k_scan_frame(u32 type, const u8 *frame, u32 len, const u8 *sender,
 		     int rssi, u32 channel, u32 tsf_lo, u32 tsf_hi);
 
+void s31k_sta_event(u32 connected, const u8 *bssid, u32 channel, u32 reason,
+		    int rssi, u32 aid);
+void s31k_sta_rx(const u8 *frame, u32 len);
+
 /* Entry points of the payload (ILP32F code, integer arguments only). */
 struct s31w_ap {
 	u8 channel;
@@ -156,6 +164,24 @@ int s31w_scan_begin(const struct s31w_scan_req *req);
 int s31w_scan_stop(void);
 int s31w_scan_end(void);
 int s31w_scan_records(struct s31w_rec *out, int max, int *total);
+/* Stage 4. */
+struct s31w_conn_req {
+	u8 ssid[32];
+	u8 ssid_len;
+	u8 bssid_set;
+	u8 bssid[6];
+	u8 channel;		/* hint, 0: none */
+	u8 join;		/* 0: look for the network only, never authenticate */
+	u8 frames;		/* deliver beacons and probe responses of the search */
+	u8 pad;
+};
+
+int s31w_connect(const struct s31w_conn_req *req);
+int s31w_disconnect(void);
+void s31w_conn_stat(u32 *out);
+int s31w_ap_info(struct s31w_rec *out);
+int s31w_tx(const void *frame, u32 len);
+int s31w_rx_enable(int on);
 int s31w_phy_enable(int cpu_mhz);
 int s31w_phy_disable(void);
 

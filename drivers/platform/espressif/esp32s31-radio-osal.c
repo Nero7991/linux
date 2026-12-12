@@ -1317,7 +1317,8 @@ int s31k_event_post(const char *base, int id, void *data, u32 size)
 {
 	u32 w0 = 0;
 
-	if (data && size >= 4)
+	/* Larger events start with a network name: keep that out of the log. */
+	if (data && size >= 4 && size <= 8)
 		memcpy(&w0, data, 4);
 	pr_info("event %s id %d, %u bytes, first word %08x\n", base ? base : "?", id, size, w0);
 	if (id >= 0 && id < BITS_PER_LONG) {
@@ -1367,6 +1368,30 @@ void s31k_scan_frame(u32 type, const u8 *frame, u32 len, const u8 *sender,
 	cb = READ_ONCE(s31k_scan_frame_cb);
 	if (cb)
 		cb(type, frame, len, sender, rssi, channel, (u64)tsf_hi << 32 | tsf_lo);
+}
+
+/* Stage 4: station events and received data frames, for the cfg80211 driver. */
+void (*s31k_sta_event_cb)(u32 connected, const u8 *bssid, u32 channel, u32 reason,
+			  int rssi, u32 aid);
+void (*s31k_sta_rx_cb)(const u8 *frame, u32 len);
+
+void s31k_sta_event(u32 connected, const u8 *bssid, u32 channel, u32 reason,
+		    int rssi, u32 aid)
+{
+	void (*cb)(u32, const u8 *, u32, u32, int, u32);
+
+	cb = READ_ONCE(s31k_sta_event_cb);
+	if (cb)
+		cb(connected, bssid, channel, reason, rssi, aid);
+}
+
+void s31k_sta_rx(const u8 *frame, u32 len)
+{
+	void (*cb)(const u8 *, u32);
+
+	cb = READ_ONCE(s31k_sta_rx_cb);
+	if (cb)
+		cb(frame, len);
 }
 
 int s31k_radio_cpu(void)
