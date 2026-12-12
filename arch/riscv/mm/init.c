@@ -1390,6 +1390,29 @@ static void __init setup_vm_final(void)
 	    IS_ENABLED(CONFIG_XIP_KERNEL))
 		create_kernel_page_table(swapper_pg_dir, false);
 
+#ifdef CONFIG_ESP32S31_RADIO
+	/*
+	 * EXPERIMENT (radio stage 1). Espressif's radio libraries and the mask
+	 * ROM code they call use absolute physical addresses for peripherals,
+	 * internal SRAM and the ROM itself. Give init_mm supervisor-only
+	 * identity megapages for those ranges. They sit in the user half of the
+	 * address space, so no process page table has them: only a kernel
+	 * thread that has adopted init_mm (kthread_use_mm) may run that code.
+	 * Interrupt handlers running radio code will need a real solution
+	 * (the leaves copied into every mm and excluded from user mappings).
+	 */
+	create_pgd_mapping(swapper_pg_dir, 0x20000000, 0x20000000,
+			   PGDIR_SIZE, PAGE_KERNEL);	/* modem, HP peripherals */
+	create_pgd_mapping(swapper_pg_dir, 0x20400000, 0x20400000,
+			   PGDIR_SIZE, PAGE_KERNEL);	/* clocks, PMU, eFuse */
+	create_pgd_mapping(swapper_pg_dir, 0x2c000000, 0x2c000000,
+			   PGDIR_SIZE, PAGE_KERNEL);	/* cache registers */
+	create_pgd_mapping(swapper_pg_dir, 0x2f000000, 0x2f000000,
+			   PGDIR_SIZE, PAGE_KERNEL_EXEC);	/* internal SRAM */
+	create_pgd_mapping(swapper_pg_dir, 0x2f800000, 0x2f800000,
+			   PGDIR_SIZE, PAGE_KERNEL_READ_EXEC);	/* mask ROM */
+#endif
+
 #ifdef CONFIG_KASAN
 	kasan_swapper_init();
 #endif
