@@ -618,7 +618,8 @@ static int s31r_wifi(char *args)
  *                event masks, LE Set Scan Parameters (passive), scan enable,
  *                wait, scan disable; prints report and advertiser counts
  *   bt hci <hex bytes>   one H4 packet as given, type byte first
- *   bt disable, bt stat, bt all (init, enable, test)
+ *   bt stat, bt all (init, enable, test)
+ *   bt disable force   known not to work, see s31b_exec()
  */
 #define S31B_MAX_ADV	256
 
@@ -869,6 +870,18 @@ static int s31b_exec(char *args)
 		return s31b_cmd("hci", pkt[1] | pkt[2] << 8, pkt + 4, pkt[3]);
 	}
 	if (!strcmp(sub, "disable")) {
+		/*
+		 * esp_bt_controller_disable() deletes the controller task and
+		 * then its event queue. Deleting another task is not implemented
+		 * in the OS layer: the task stays blocked on a freed queue, and a
+		 * later enable cannot hook the MAC interrupts again (seen: HCI
+		 * commands answer, a scan reports nothing). Reboot instead.
+		 */
+		tok = args ? strsep(&args, " \t\n") : NULL;
+		if (!tok || strcmp(tok, "force")) {
+			pr_info("bt: disable is not supported yet (needs task deletion); reboot instead\n");
+			return -EOPNOTSUPP;
+		}
 		r = s31b_disable();
 		pr_info("bt: esp_bt_controller_disable returned %d (0x%x), status %d\n", r, r,
 			s31b_status());
