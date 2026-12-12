@@ -5,11 +5,14 @@
  * Sources: the vendor's product page and schematic (ESP32-S31-Zero-schematic.pdf,
  * one sheet) and the pin defines of the vendor's ESP-IDF examples.
  *
- * Memory: the board is sold with 16 or 32 MB of flash and of PSRAM. The
- * memory node of esp32s31.dtsi (16 MB at 0x50000000) is kept, because the
- * boot loader maps only the first 16 MB of PSRAM and of flash; that is
- * correct for every variant and leaves the second half of an N32 or R32
- * part unused.
+ * Memory: the board is sold with 16 or 32 MB of flash and of PSRAM. This
+ * file is for the R32 parts: the memory node below overrides the 16 MB one
+ * of esp32s31.dtsi with 32 MB at 0x50000000. The SPL reads the size from
+ * the PSRAM die and maps all of it (512 pages of 64 KiB in the PSRAM MMU),
+ * so nothing else has to change. On an R16 part this tree hangs the kernel
+ * in early memory setup; such a board needs the node removed.
+ * Flash is a different matter: the SPL maps 16 MB of it, starting at flash
+ * offset 0x100000, whatever the size of the part.
  *
  * Not described because there is no binding or driver for it here:
  * - the WS2812B RGB LED, data input on GPIO60 through a level shifter
@@ -29,6 +32,11 @@
 / {
 	model = "Waveshare ESP32-S31-Zero";
 	compatible = "waveshare,esp32-s31-zero", "esp,esp32s31";
+
+	memory@50000000 {
+		device_type = "memory";
+		reg = <0x50000000 0x02000000>;
+	};
 
 	aliases {
 		i2c0 = &i2c0;
