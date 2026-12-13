@@ -8,9 +8,10 @@
 #define RUNTIME_DISCARD_EXIT
 
 #ifdef CONFIG_XIP_KERNEL
-#include <asm/esp32s31_radio_map.h>
 #include "vmlinux-xip.lds.S"
 #else
+
+#include <asm/esp32s31_radio_map.h>
 
 #include <asm/pgtable.h>
 #define LOAD_OFFSET KERNEL_LINK_ADDR
