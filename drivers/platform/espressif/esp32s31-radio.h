@@ -185,6 +185,8 @@ struct s31w_rec {
 int s31w_efuse_mac(u8 *mac);
 int s31w_get_mac(u8 *mac);
 int s31w_get_country(u8 *out);
+int s31w_rssi(int *rssi);
+int s31w_txpower(int quarter_dbm, int *now);
 int s31w_scan_begin(const struct s31w_scan_req *req);
 int s31w_scan_stop(void);
 int s31w_scan_end(void);

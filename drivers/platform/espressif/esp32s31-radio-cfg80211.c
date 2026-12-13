@@ -151,7 +151,7 @@
 #define S31C_TEST_SSID		"s31-no-such"
 
 enum { S31C_OPEN, S31C_STOP, S31C_SCAN, S31C_CONNECT, S31C_DISCONNECT,
-       S31C_EVENTS, S31C_WATCHDOG, S31C_SET_PS };
+       S31C_EVENTS, S31C_WATCHDOG, S31C_SET_PS, S31C_GET_STA, S31C_SET_TXP };
 enum { S31C_F_ABORT };
 enum { S31C_IDLE, S31C_CONNECTING, S31C_CONNECTED };
 
@@ -235,6 +235,9 @@ struct s31c {
 	struct task_struct *data_thread;
 	struct napi_struct napi;	/* threaded: receive processing in batches */
 	unsigned int tx_batch, tsq_shift;
+	u8 cur_bssid[ETH_ALEN];		/* while connected; command thread writes */
+	int sta_rssi;			/* answer of S31C_GET_STA */
+	int txp_req, txp_now;		/* transmit power limit, 0.25 dBm; 0: library default */
 
 	/* The key of "cfg psk", for the next connect request. */
 	struct mutex key_lock;
@@ -1056,6 +1059,7 @@ static void s31c_on_connected(struct s31c *c, const struct s31c_sta_ev *ev)
 		return;
 	}
 	n = s31c_conn_frames(c, true);
+	ether_addr_copy(c->cur_bssid, ev->bssid);
 	r = s31w_rx_enable(1);
 	if (r)
 		pr_warn("esp_wifi_internal_reg_rxcb failed, 0x%x\n", r);
@@ -1321,6 +1325,21 @@ static int s31c_do_stop(struct s31c *c)
 	return ret;
 }
 
+/* The transmit power limit asked for with "iw dev wlan0 set txpower". */
+static void s31c_do_set_txp(struct s31c *c, struct s31c_cmd *cmd)
+{
+	int now = 0, r = s31w_txpower(c->txp_req, &now);
+
+	c->txp_now = now;
+	if (r) {
+		pr_warn("tx power: esp_wifi_set_max_tx_power(%d) failed, 0x%x\n", c->txp_req, r);
+		if (cmd)
+			cmd->ret = -EIO;
+		return;
+	}
+	pr_info("tx power limit %d.%02d dBm\n", now / 4, (now % 4) * 25);
+}
+
 static void s31c_do_open(struct s31c *c, struct s31c_cmd *cmd)
 {
 	u8 mac[ETH_ALEN] = { }, cc[6] = { };
@@ -1337,6 +1356,8 @@ static void s31c_do_open(struct s31c *c, struct s31c_cmd *cmd)
 	r = s31w_get_mac(mac);
 	pr_info("open: esp_wifi_get_mac %d, station address %s wlan0's\n", r,
 		ether_addr_equal(mac, c->ndev->dev_addr) ? "equals" : "DIFFERS from");
+	/* A limit set earlier, or just the library's default for get_tx_power. */
+	s31c_do_set_txp(c, NULL);
 	r = s31w_get_country(cc);
 	pr_info("open: esp_wifi_get_country %d: \"%c%c\" start channel %u, %u channels, max tx power %d, policy %s\n",
 		r, cc[0] ? cc[0] : '?', cc[1] ? cc[1] : '?', cc[2], cc[3], (s8)cc[4],
@@ -1362,6 +1383,18 @@ static void s31c_do_set_ps(struct s31c *c, struct s31c_cmd *cmd)
 	c->ps = on;
 	pr_info("power save %s (%s)\n", on ? "on" : "off",
 		on ? "modem sleep, wakes for every DTIM beacon" : "receiver always on");
+}
+
+/* For get_station: what the library knows about the link. */
+static void s31c_do_get_sta(struct s31c *c, struct s31c_cmd *cmd)
+{
+	int rssi = 0;
+
+	if (c->state != S31C_CONNECTED || s31w_rssi(&rssi)) {
+		cmd->ret = -ENOLINK;
+		return;
+	}
+	c->sta_rssi = rssi;
 }
 
 static long s31c_exec(void *arg)
@@ -1399,6 +1432,12 @@ static long s31c_exec(void *arg)
 		break;
 	case S31C_SET_PS:
 		s31c_do_set_ps(c, cmd);
+		break;
+	case S31C_GET_STA:
+		s31c_do_get_sta(c, cmd);
+		break;
+	case S31C_SET_TXP:
+		s31c_do_set_txp(c, cmd);
 		break;
 	}
 	return 0;
@@ -1714,12 +1753,90 @@ static int s31c_set_power_mgmt(struct wiphy *wiphy, struct net_device *dev,
 	return s31c_cmd_sync(c, S31C_SET_PS);
 }
 
+/*
+ * "iw dev wlan0 link" and "station dump". The library gives the averaged
+ * signal strength of the access point; it has no call for the current
+ * transmit or receive rate, so no bitrate is reported. The frame and byte
+ * counts are the interface's own.
+ */
+static int s31c_get_station(struct wiphy *wiphy, struct net_device *dev, const u8 *mac,
+			    struct station_info *sinfo)
+{
+	struct s31c *c = wiphy_priv(wiphy);
+	int ret;
+
+	if (!c->up || !READ_ONCE(c->connected) || !ether_addr_equal(mac, c->cur_bssid))
+		return -ENOENT;
+	ret = s31c_cmd_sync(c, S31C_GET_STA);
+	if (ret)
+		return ret == -ENOLINK ? -ENOENT : ret;
+	sinfo->signal = c->sta_rssi;
+	sinfo->tx_packets = dev->stats.tx_packets;
+	sinfo->tx_bytes = dev->stats.tx_bytes;
+	sinfo->tx_failed = dev->stats.tx_errors;
+	sinfo->rx_packets = dev->stats.rx_packets;
+	sinfo->rx_bytes = dev->stats.rx_bytes;
+	sinfo->filled = BIT_ULL(NL80211_STA_INFO_SIGNAL) | BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
+			BIT_ULL(NL80211_STA_INFO_TX_BYTES) | BIT_ULL(NL80211_STA_INFO_TX_FAILED) |
+			BIT_ULL(NL80211_STA_INFO_RX_PACKETS) | BIT_ULL(NL80211_STA_INFO_RX_BYTES);
+	return 0;
+}
+
+static int s31c_dump_station(struct wiphy *wiphy, struct net_device *dev, int idx, u8 *mac,
+			     struct station_info *sinfo)
+{
+	struct s31c *c = wiphy_priv(wiphy);
+
+	if (idx || !c->up || !READ_ONCE(c->connected))
+		return -ENOENT;
+	ether_addr_copy(mac, c->cur_bssid);
+	return s31c_get_station(wiphy, dev, mac, sinfo);
+}
+
+/*
+ * "iw dev wlan0 set txpower limit|fixed <mBm>" and "auto". The library takes
+ * one limit for all rates (esp_wifi_set_max_tx_power, 2 to 20 dBm in steps of
+ * 0.25 dBm) and lowers the rates that are allowed less on its own, so "fixed"
+ * is a limit as well. The limit is kept over a down and up of the interface.
+ * Close to an access point the full 20 dBm cost two thirds of the upload
+ * rate (docs/debugging/2026-12-12_wifi-throughput.md in the board repository).
+ */
+#define S31C_TXP_MAX	80	/* 20 dBm, what the wiphy's channels declare */
+
+static int s31c_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, int radio_idx,
+			     enum nl80211_tx_power_setting type, int mbm)
+{
+	struct s31c *c = wiphy_priv(wiphy);
+
+	if (type == NL80211_TX_POWER_AUTOMATIC)
+		c->txp_req = S31C_TXP_MAX;
+	else
+		c->txp_req = clamp(mbm / 25, 8, S31C_TXP_MAX);
+	if (!c->up)
+		return 0;
+	return s31c_cmd_sync(c, S31C_SET_TXP);
+}
+
+static int s31c_get_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, int radio_idx,
+			     unsigned int link_id, int *dbm)
+{
+	struct s31c *c = wiphy_priv(wiphy);
+	int q = c->up && c->txp_now ? c->txp_now : c->txp_req ? c->txp_req : S31C_TXP_MAX;
+
+	*dbm = q / 4;
+	return 0;
+}
+
 static const struct cfg80211_ops s31c_ops = {
 	.scan = s31c_scan,
 	.abort_scan = s31c_abort_scan,
 	.connect = s31c_connect,
 	.disconnect = s31c_disconnect,
 	.set_power_mgmt = s31c_set_power_mgmt,
+	.get_station = s31c_get_station,
+	.set_tx_power = s31c_set_tx_power,
+	.get_tx_power = s31c_get_tx_power,
+	.dump_station = s31c_dump_station,
 };
 
 /* ------------------------------------------------------------- netdev */
