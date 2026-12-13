@@ -143,7 +143,7 @@
 #define S31C_TEST_SSID		"s31-no-such"
 
 enum { S31C_OPEN, S31C_STOP, S31C_SCAN, S31C_CONNECT, S31C_DISCONNECT,
-       S31C_EVENTS, S31C_WATCHDOG };
+       S31C_EVENTS, S31C_WATCHDOG, S31C_SET_PS };
 enum { S31C_F_ABORT };
 enum { S31C_IDLE, S31C_CONNECTING, S31C_CONNECTED };
 
@@ -193,6 +193,9 @@ struct s31c {
 	unsigned int conn_queued;	/* connect commands not yet carried out */
 	unsigned long flags;
 	bool up;
+	bool ps_req;			/* power save asked for; under the wiphy mutex */
+	bool ps;			/* what the library was last told */
+	unsigned long ps_sets, ps_errs;
 
 	spinlock_t frame_lock;		/* frames, collecting and the counters below */
 	struct list_head frames;
@@ -1330,6 +1333,27 @@ static void s31c_do_open(struct s31c *c, struct s31c_cmd *cmd)
 		cc[5] ? "manual" : "auto");
 }
 
+/*
+ * Modem sleep on or off. The library keeps the mode over connects and
+ * disconnects; the payload keeps it over a stop and start.
+ */
+static void s31c_do_set_ps(struct s31c *c, struct s31c_cmd *cmd)
+{
+	bool on = c->ps_req;
+	int r = s31w_set_ps(on);
+
+	c->ps_sets++;
+	if (r) {
+		c->ps_errs++;
+		pr_warn("power save %s: esp_wifi_set_ps failed, 0x%x\n", on ? "on" : "off", r);
+		cmd->ret = -EIO;
+		return;
+	}
+	c->ps = on;
+	pr_info("power save %s (%s)\n", on ? "on" : "off",
+		on ? "modem sleep, wakes for every DTIM beacon" : "receiver always on");
+}
+
 static long s31c_exec(void *arg)
 {
 	struct s31c_cmd *cmd = arg;
@@ -1362,6 +1386,9 @@ static long s31c_exec(void *arg)
 		break;
 	case S31C_WATCHDOG:
 		s31c_do_watchdog(c);
+		break;
+	case S31C_SET_PS:
+		s31c_do_set_ps(c, cmd);
 		break;
 	}
 	return 0;
@@ -1657,11 +1684,32 @@ static int s31c_disconnect(struct wiphy *wiphy, struct net_device *dev, u16 reas
 	return 0;
 }
 
+/*
+ * "iw dev wlan0 set power_save on|off". cfg80211 also calls this each time
+ * the interface comes up, with the state it keeps for the interface, which
+ * is off until somebody turns it on (CFG80211_DEFAULT_PS is not set). On is
+ * ESP-IDF's minimum modem sleep: the station tells the access point that it
+ * sleeps and wakes for every DTIM beacon. The timeout is the library's own.
+ * While the interface is down the library is stopped and there is nothing
+ * to tell; cfg80211 asks again when it comes up.
+ */
+static int s31c_set_power_mgmt(struct wiphy *wiphy, struct net_device *dev,
+			       bool enabled, int timeout)
+{
+	struct s31c *c = wiphy_priv(wiphy);
+
+	c->ps_req = enabled;
+	if (!c->up)
+		return 0;
+	return s31c_cmd_sync(c, S31C_SET_PS);
+}
+
 static const struct cfg80211_ops s31c_ops = {
 	.scan = s31c_scan,
 	.abort_scan = s31c_abort_scan,
 	.connect = s31c_connect,
 	.disconnect = s31c_disconnect,
+	.set_power_mgmt = s31c_set_power_mgmt,
 };
 
 /* ------------------------------------------------------------- netdev */
@@ -1949,7 +1997,7 @@ bool s31c_idle(void)
 void s31c_stat(void)
 {
 	struct s31c *c = s31c;
-	u32 hook[S31W_CONN_STAT_WORDS];
+	u32 hook[S31W_CONN_STAT_WORDS], ps[S31W_PS_STAT_WORDS];
 
 	if (!c)
 		return;
@@ -1972,6 +2020,10 @@ void s31c_stat(void)
 	pr_info("stat: rx frames %lu (deferred %lu, injected %lu), not connected %lu, bad length %lu, no memory %lu, in queue %u\n",
 		c->rx_frames, c->rx_deferred, c->rx_injected, c->rx_not_connected, c->rx_bad,
 		c->rx_nomem, skb_queue_len(&c->rxq));
+	s31w_ps_stat(ps);
+	pr_info("stat: power save %s (asked %s), library mode %d, set %lu times (%lu failed), phy enable calls %u, phy disable calls %u\n",
+		c->ps ? "on" : "off", c->ps_req ? "on" : "off", (int)ps[0], c->ps_sets,
+		c->ps_errs, ps[1], ps[2]);
 	s31w_conn_stat(hook);
 	pr_info("stat: security: key for the next connect %s; connects with a key %lu (PSK from the request %lu), refused for want of a key %lu, port authorized %lu\n",
 		c->key_len ? "set" : "none", c->conn_wpa, c->conn_offload, c->conn_nokey,

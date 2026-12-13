@@ -215,6 +215,14 @@ void s31w_conn_stat(u32 *out);
 int s31w_ap_info(struct s31w_rec *out);
 int s31w_tx(const void *frame, u32 len);
 int s31w_rx_enable(int on);
+/*
+ * Power stage 2: Wi-Fi modem sleep. on: ESP-IDF's WIFI_PS_MIN_MODEM, off:
+ * WIFI_PS_NONE. out: the mode the library reports, calls of its PHY enable
+ * and PHY disable hooks.
+ */
+int s31w_set_ps(int on);
+void s31w_ps_stat(u32 *out);
+#define S31W_PS_STAT_WORDS	3
 /* Stage 5: supplicant self-test. out: checks, failures, microseconds per PMK. */
 int s31w_selftest(u32 *out);
 #define S31W_CONN_STAT_WORDS	8	/* what s31w_conn_stat() writes */
