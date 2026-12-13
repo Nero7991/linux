@@ -38,6 +38,8 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/soc/espressif/esp32s31-crit.h>
+#include <linux/soc/espressif/esp32s31-radio.h>
+#include <linux/thermal.h>
 
 /* Sensor block */
 #define TSENS_CTRL			0x00
@@ -344,6 +346,34 @@ static int esp32s31_tsens_read(struct device *dev, enum hwmon_sensor_types type,
 	return esp32s31_tsens_millicelsius(dev_get_drvdata(dev), val);
 }
 
+static int esp32s31_tsens_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	long val;
+	int ret = esp32s31_tsens_millicelsius(thermal_zone_device_priv(tz), &val);
+
+	if (!ret)
+		*temp = val;
+	return ret;
+}
+
+/*
+ * Critical trip. An orderly poweroff does not cut the supply of these
+ * boards and takes seconds, so the radio, the one large source of heat that
+ * software controls, is switched off first. Then the kernel's default: an
+ * orderly poweroff, which ends with both CPUs waiting for an interrupt that
+ * does not come.
+ */
+static void esp32s31_tsens_critical(struct thermal_zone_device *tz)
+{
+	esp32s31_radio_thermal_off();
+	thermal_zone_device_critical(tz);
+}
+
+static const struct thermal_zone_device_ops esp32s31_tsens_tz_ops = {
+	.get_temp = esp32s31_tsens_get_temp,
+	.critical = esp32s31_tsens_critical,
+};
+
 static umode_t esp32s31_tsens_is_visible(const void *data, enum hwmon_sensor_types type,
 					 u32 attr, int channel)
 {
@@ -434,6 +464,7 @@ static int esp32s31_tsens_probe(struct platform_device *pdev)
 	struct esp32s31_tsens *t;
 	struct regmap *efuse;
 	struct resource *res;
+	struct thermal_zone_device *tz;
 	struct device *hwmon;
 	u32 ctrl, clk, pmu, val, raw;
 	int ret;
@@ -495,7 +526,16 @@ static int esp32s31_tsens_probe(struct platform_device *pdev)
 	hwmon = devm_hwmon_device_register_with_info(dev, "esp32s31_tsens", t,
 						     &esp32s31_tsens_chip_info,
 						     esp32s31_tsens_groups);
-	return PTR_ERR_OR_ZERO(hwmon);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
+
+	/* A thermal zone, if the device tree has one for this sensor. */
+	if (IS_ENABLED(CONFIG_THERMAL_OF)) {
+		tz = devm_thermal_of_zone_register(dev, 0, t, &esp32s31_tsens_tz_ops);
+		if (IS_ERR(tz) && PTR_ERR(tz) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(tz), "thermal zone\n");
+	}
+	return 0;
 }
 
 static const struct of_device_id esp32s31_tsens_of_match[] = {
