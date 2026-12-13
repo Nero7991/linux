@@ -236,6 +236,16 @@ int s31b_enable(void);
 int s31b_disable(void);
 int s31b_status(void);
 int s31b_hci_send(const u8 *pkt, u32 len);
+/*
+ * The controller's wake from sleep (the payload's glue/bt/s31_bt_lp.c). out:
+ * waits for the low-power timer, targets missed, rescued, rescue tries,
+ * rescues failed, target and counter of the last miss, rescue on; then 24
+ * words that only a debug payload fills. ctl: 0 and 1 switch the rescue off
+ * and on, other values are commands of a debug payload.
+ */
+void s31b_lp_stat(u32 *out);
+void s31b_lp_ctl(u32 what);
+#define S31B_LP_STAT_WORDS	32
 int s31w_phy_enable(int cpu_mhz);
 int s31w_phy_disable(void);
 

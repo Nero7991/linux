@@ -659,6 +659,7 @@ static int s31r_wifi(char *args)
  *                wait, scan disable; prints report and advertiser counts
  *   bt hci <hex bytes>   one H4 packet as given, type byte first
  *   bt stat, bt all (init, enable, test)
+ *   bt lp 0|1    the rescue of a missed wake target off, on (s31b_lp_show)
  *   bt register  register hci0 now (only needed with
  *                CONFIG_ESP32S31_RADIO_BT_HCI_DEFER)
  *
@@ -908,6 +909,33 @@ static int s31b_scan(unsigned int secs)
 	return r;
 }
 
+/*
+ * The controller's wake from sleep. When the host starts something while the
+ * controller sleeps, the library writes "counter + 2" as the target of the
+ * modem's low-power timer and waits for it with no time limit. A target that
+ * the 100 kHz counter has passed by then is only reached when the 24-bit
+ * counter has wrapped, 168 s later, with the controller task spinning on the
+ * radio CPU. The payload watches that wait, counts a missed target and
+ * writes it again ("rescue"); "bt lp 0" switches the rescue off.
+ */
+static void s31b_lp_show(void)
+{
+	u32 st[S31B_LP_STAT_WORDS] = { };
+	u32 *d = st + 8;
+
+	s31b_lp_stat(st);
+	pr_info("bt: lp timer: wake waits %u, targets missed %u, rescued %u in %u tries, not rescued %u, rescue %s; last miss: target %06x counter %06x\n",
+		st[0], st[1], st[2], st[3], st[4], st[7] ? "on" : "off", st[5], st[6]);
+	if (!d[22])
+		return;
+	/* A payload built with BT_LP_DEBUG=1. */
+	pr_info("bt: lp timer: debug: target rewritten %u; counter ticks from its read to after the write 0:%u 1:%u 2:%u more:%u odd:%u, of the missed ones 0:%u 1:%u 2:%u more:%u\n",
+		d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
+	pr_info("bt: lp timer: debug: us between the critical section enters <1:%u <2:%u <4:%u <8:%u <16:%u more:%u, of the missed ones <1:%u <2:%u <4:%u <8:%u <16:%u more:%u (%u time counts per us)\n",
+		d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20],
+		d[21], d[22]);
+}
+
 static int s31b_exec(char *args)
 {
 	char *sub = args ? strsep(&args, " \t\n") : NULL;
@@ -920,6 +948,14 @@ static int s31b_exec(char *args)
 		return -EINVAL;
 	if (!strcmp(sub, "register"))
 		return s31h_register();
+	if (!strcmp(sub, "lp")) {
+		tok = args ? strsep(&args, " \t\n") : NULL;
+		if (!tok || kstrtou32(tok, 0, &v))
+			return -EINVAL;
+		s31b_lp_ctl(v);
+		s31b_lp_show();
+		return 0;
+	}
 	/* While hci0 is up the controller belongs to the HCI core. */
 	if (s31h_running() && strcmp(sub, "stat")) {
 		pr_info("bt: hci0 is up, raw commands are refused\n");
@@ -981,6 +1017,7 @@ static int s31b_exec(char *args)
 		pr_info("bt: controller status %d, events %lu, not events %lu\n", s31b_status(),
 			s31b_events, s31b_dropped);
 		s31h_stat();
+		s31b_lp_show();
 		s31r_clk_show("bt stat");
 		s31k_stat();
 		return 0;
