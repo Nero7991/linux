@@ -14,10 +14,15 @@
  * then subtracts a per-chip correction from eFuse (tenths of a degree).
  *
  * The radio libraries use the sensor as well: the PHY powers it up, reads it
- * and selects the range with code of its own in the mask ROM. This driver
- * therefore sets the sensor up only when it finds it powered down, writes
- * the range only then, and otherwise reads the range in use before every
- * conversion. It never changes a range the PHY may be tracking.
+ * and selects the range with code of its own in the mask ROM
+ * (phy_tsens_temp_read_local, phy_tsens_dac_cal). That code reads the range
+ * register before every conversion and moves the range when the result lies
+ * outside the range in use. This driver does the same, with the same limits,
+ * so either side may move the range and the other follows: the range in use
+ * is read before every conversion, and a result outside it selects the range
+ * that covers it (as ESP-IDF's temperature_sensor_hal_get_degree() does).
+ * Without that the default range ends at code 255, 91 degrees before the
+ * eFuse correction.
  */
 
 #include <linux/bitfield.h>
@@ -107,6 +112,8 @@ struct esp32s31_tsens {
 	int calib;		/* eFuse correction, tenths of a degree */
 	int range;		/* index of the range last seen or set */
 	u8 dac;			/* DAC value last read */
+	bool fixed_range;	/* test: the range was written by hand, keep it */
+	unsigned int range_changes;
 	bool dac_unknown_warned;
 };
 
@@ -159,6 +166,40 @@ static int esp32s31_tsens_dac_to_range(u8 dac)
 	return -EINVAL;
 }
 
+/* Degrees Celsius before the eFuse correction, as the ranges are stated. */
+static int esp32s31_tsens_degrees(u32 raw, int range)
+{
+	return (4386 * (int)raw - 278800 * esp32s31_tsens_ranges[range].offset -
+		205200) / 10000;
+}
+
+/* The range for a temperature outside the range in use: the ROM's choice. */
+static int esp32s31_tsens_range_for(int deg)
+{
+	if (deg >= esp32s31_tsens_ranges[1].max)
+		return 0;
+	if (deg >= esp32s31_tsens_ranges[2].max)
+		return 1;
+	if (deg > esp32s31_tsens_ranges[2].min)
+		return 2;
+	if (deg > esp32s31_tsens_ranges[3].min)
+		return 3;
+	return 4;
+}
+
+/* Caller holds the critical section. */
+static int esp32s31_tsens_write_dac(struct esp32s31_tsens *t, u8 dac)
+{
+	u8 reg;
+	int ret;
+
+	ret = esp32s31_regi2c_xfer(t, I2C_SARADC_TSENS_DAC, false, &reg);
+	if (ret)
+		return ret;
+	reg = (reg & ~I2C_SARADC_TSENS_DAC_MASK) | dac;
+	return esp32s31_regi2c_xfer(t, I2C_SARADC_TSENS_DAC, true, &reg);
+}
+
 /*
  * Power the sensor up the way ESP-IDF's temperature_sensor_power_acquire()
  * does. Only called when it is found powered down, so nobody else is using
@@ -166,7 +207,7 @@ static int esp32s31_tsens_dac_to_range(u8 dac)
  */
 static int esp32s31_tsens_power_up(struct esp32s31_tsens *t)
 {
-	u8 dac, reg;
+	u8 dac;
 	u32 pmu;
 	int ret;
 
@@ -189,11 +230,7 @@ static int esp32s31_tsens_power_up(struct esp32s31_tsens *t)
 	writel(readl(t->base + TSENS_CTRL) | TSENS_CTRL_POWER_UP, t->base + TSENS_CTRL);
 
 	dac = esp32s31_tsens_ranges[TSENS_DEFAULT_RANGE].dac;
-	ret = esp32s31_regi2c_xfer(t, I2C_SARADC_TSENS_DAC, false, &reg);
-	if (!ret) {
-		reg = (reg & ~I2C_SARADC_TSENS_DAC_MASK) | dac;
-		ret = esp32s31_regi2c_xfer(t, I2C_SARADC_TSENS_DAC, true, &reg);
-	}
+	ret = esp32s31_tsens_write_dac(t, dac);
 
 	esp32s31_crit_exit();
 
@@ -205,8 +242,8 @@ static int esp32s31_tsens_power_up(struct esp32s31_tsens *t)
 	return 0;
 }
 
-/* Returns the raw code and updates t->dac and t->range. */
-static int esp32s31_tsens_convert(struct esp32s31_tsens *t, u32 *raw)
+/* One reading of the range and the code. Updates t->dac and t->range. */
+static int esp32s31_tsens_sample(struct esp32s31_tsens *t, u32 *raw)
 {
 	u32 ctrl;
 	u8 reg;
@@ -247,15 +284,42 @@ static int esp32s31_tsens_convert(struct esp32s31_tsens *t, u32 *raw)
 	return 0;
 }
 
-static int esp32s31_tsens_read(struct device *dev, enum hwmon_sensor_types type,
-			       u32 attr, int channel, long *val)
+/*
+ * Returns the raw code and updates t->dac and t->range. A result outside the
+ * range in use moves the range and is taken again.
+ */
+static int esp32s31_tsens_convert(struct esp32s31_tsens *t, u32 *raw)
 {
-	struct esp32s31_tsens *t = dev_get_drvdata(dev);
+	int ret, deg, range;
+
+	ret = esp32s31_tsens_sample(t, raw);
+	if (ret || t->fixed_range)
+		return ret;
+	deg = esp32s31_tsens_degrees(*raw, t->range);
+	if (deg >= esp32s31_tsens_ranges[t->range].min &&
+	    deg <= esp32s31_tsens_ranges[t->range].max)
+		return 0;
+	range = esp32s31_tsens_range_for(deg);
+	if (range == t->range)
+		return 0;
+
+	esp32s31_crit_enter();
+	ret = esp32s31_tsens_write_dac(t, esp32s31_tsens_ranges[range].dac);
+	esp32s31_crit_exit();
+	if (ret)
+		return ret;
+	dev_dbg(t->dev, "code %u is %d C: range offset %d to %d\n", *raw, deg,
+		esp32s31_tsens_ranges[t->range].offset, esp32s31_tsens_ranges[range].offset);
+	t->range_changes++;
+	usleep_range(TSENS_SETTLE_US, 2 * TSENS_SETTLE_US);
+	return esp32s31_tsens_sample(t, raw);
+}
+
+/* Millidegrees Celsius, eFuse correction applied. */
+static int esp32s31_tsens_millicelsius(struct esp32s31_tsens *t, long *val)
+{
 	u32 raw;
 	int ret;
-
-	if (type != hwmon_temp || attr != hwmon_temp_input)
-		return -EOPNOTSUPP;
 
 	mutex_lock(&t->lock);
 	ret = esp32s31_tsens_convert(t, &raw);
@@ -270,6 +334,14 @@ static int esp32s31_tsens_read(struct device *dev, enum hwmon_sensor_types type,
 			205200) / 10 - 100 * t->calib;
 	mutex_unlock(&t->lock);
 	return ret;
+}
+
+static int esp32s31_tsens_read(struct device *dev, enum hwmon_sensor_types type,
+			       u32 attr, int channel, long *val)
+{
+	if (type != hwmon_temp || attr != hwmon_temp_input)
+		return -EOPNOTSUPP;
+	return esp32s31_tsens_millicelsius(dev_get_drvdata(dev), val);
 }
 
 static umode_t esp32s31_tsens_is_visible(const void *data, enum hwmon_sensor_types type,
@@ -303,12 +375,51 @@ static ssize_t raw_show(struct device *dev, struct device_attribute *attr, char 
 	mutex_lock(&t->lock);
 	ret = esp32s31_tsens_convert(t, &raw);
 	if (!ret)
-		ret = sysfs_emit(buf, "%u %u %d %d\n", raw, t->dac,
-				 esp32s31_tsens_ranges[t->range].offset, t->calib);
+		ret = sysfs_emit(buf, "%u %u %d %d %u%s\n", raw, t->dac,
+				 esp32s31_tsens_ranges[t->range].offset, t->calib,
+				 t->range_changes, t->fixed_range ? " fixed" : "");
 	mutex_unlock(&t->lock);
 	return ret;
 }
-static DEVICE_ATTR_RO(raw);
+
+/*
+ * For checking the ranges against each other: an offset (-2 to 2) selects
+ * that range and keeps it, "auto" gives the choice back to the driver. The
+ * PHY may still move a fixed range; the driver then follows it.
+ */
+static ssize_t raw_store(struct device *dev, struct device_attribute *attr,
+			 const char *buf, size_t count)
+{
+	struct esp32s31_tsens *t = dev_get_drvdata(dev);
+	int offset, i, ret = -EINVAL;
+	u32 raw;
+
+	mutex_lock(&t->lock);
+	if (sysfs_streq(buf, "auto")) {
+		t->fixed_range = false;
+		ret = 0;
+	} else if (!kstrtoint(buf, 10, &offset)) {
+		for (i = 0; i < ARRAY_SIZE(esp32s31_tsens_ranges); i++) {
+			if (esp32s31_tsens_ranges[i].offset != offset)
+				continue;
+			/* Powers the sensor up if need be. */
+			ret = esp32s31_tsens_sample(t, &raw);
+			if (ret)
+				break;
+			esp32s31_crit_enter();
+			ret = esp32s31_tsens_write_dac(t, esp32s31_tsens_ranges[i].dac);
+			esp32s31_crit_exit();
+			if (!ret) {
+				t->fixed_range = true;
+				usleep_range(TSENS_SETTLE_US, 2 * TSENS_SETTLE_US);
+			}
+			break;
+		}
+	}
+	mutex_unlock(&t->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(raw);
 
 static struct attribute *esp32s31_tsens_attrs[] = {
 	&dev_attr_raw.attr,
