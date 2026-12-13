@@ -118,10 +118,13 @@
 #include <linux/math.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
+#include <linux/soc/espressif/esp32s31-radio.h>
 #include <linux/spinlock.h>
+#include <linux/thermal.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <net/cfg80211.h>
@@ -151,9 +154,12 @@
 #define S31C_TEST_SSID		"s31-no-such"
 
 enum { S31C_OPEN, S31C_STOP, S31C_SCAN, S31C_CONNECT, S31C_DISCONNECT,
-       S31C_EVENTS, S31C_WATCHDOG, S31C_SET_PS, S31C_GET_STA, S31C_SET_TXP };
+       S31C_EVENTS, S31C_WATCHDOG, S31C_SET_PS, S31C_GET_STA, S31C_SET_TXP,
+       S31C_COOL_TXP };
 enum { S31C_F_ABORT };
 enum { S31C_IDLE, S31C_CONNECTING, S31C_CONNECTED };
+
+#define S31C_TXP_MAX	80	/* 20 dBm, what the wiphy's channels declare */
 
 struct s31c_cmd {
 	struct list_head node;
@@ -238,6 +244,11 @@ struct s31c {
 	u8 cur_bssid[ETH_ALEN];		/* while connected; command thread writes */
 	int sta_rssi;			/* answer of S31C_GET_STA */
 	int txp_req, txp_now;		/* transmit power limit, 0.25 dBm; 0: library default */
+	struct thermal_cooling_device *cdev;
+	unsigned long cool_state;	/* index into s31c_cool_txp; thermal core */
+	bool cool_used;			/* a cooling state has lowered the limit before */
+	bool thermal_off;		/* closed at the critical temperature, for good */
+	unsigned long cool_sets;
 
 	/* The key of "cfg psk", for the next connect request. */
 	struct mutex key_lock;
@@ -1325,19 +1336,42 @@ static int s31c_do_stop(struct s31c *c)
 	return ret;
 }
 
-/* The transmit power limit asked for with "iw dev wlan0 set txpower". */
+/*
+ * Transmit power limit of each cooling state, 0.25 dBm: 20 (no cap), 15,
+ * 8.5, 5 and 2 dBm, all values the library takes as they are. State 0 leaves
+ * the limit to "iw dev wlan0 set txpower"; a higher state caps it. See
+ * s31c_cool_set_cur_state().
+ */
+static const u8 s31c_cool_txp[] = { S31C_TXP_MAX, 60, 34, 20, 8 };
+
+/*
+ * The transmit power limit: what "iw dev wlan0 set txpower" asked for, capped
+ * by the cooling state.
+ */
 static void s31c_do_set_txp(struct s31c *c, struct s31c_cmd *cmd)
 {
-	int now = 0, r = s31w_txpower(c->txp_req, &now);
+	int cap = s31c_cool_txp[min_t(unsigned long, READ_ONCE(c->cool_state),
+				      ARRAY_SIZE(s31c_cool_txp) - 1)];
+	int req = c->txp_req, now = 0, r;
 
+	/* 0 only reads: the library's default, as long as nothing lowered it. */
+	if (cap < S31C_TXP_MAX || c->cool_used) {
+		c->cool_used = true;
+		req = min(req ? req : S31C_TXP_MAX, cap);
+	}
+	r = s31w_txpower(req, &now);
 	c->txp_now = now;
 	if (r) {
-		pr_warn("tx power: esp_wifi_set_max_tx_power(%d) failed, 0x%x\n", c->txp_req, r);
+		pr_warn("tx power: esp_wifi_set_max_tx_power(%d) failed, 0x%x\n", req, r);
 		if (cmd)
 			cmd->ret = -EIO;
 		return;
 	}
-	pr_info("tx power limit %d.%02d dBm\n", now / 4, (now % 4) * 25);
+	/* The thermal core moves the cap every few seconds: not logged. */
+	if (cmd && cmd->type == S31C_COOL_TXP)
+		return;
+	pr_info("tx power limit %d.%02d dBm%s\n", now / 4, (now % 4) * 25,
+		cap < S31C_TXP_MAX ? " (thermal)" : "");
 }
 
 static void s31c_do_open(struct s31c *c, struct s31c_cmd *cmd)
@@ -1437,6 +1471,7 @@ static long s31c_exec(void *arg)
 		s31c_do_get_sta(c, cmd);
 		break;
 	case S31C_SET_TXP:
+	case S31C_COOL_TXP:
 		s31c_do_set_txp(c, cmd);
 		break;
 	}
@@ -1801,8 +1836,6 @@ static int s31c_dump_station(struct wiphy *wiphy, struct net_device *dev, int id
  * Close to an access point the full 20 dBm cost two thirds of the upload
  * rate (docs/debugging/2026-12-12_wifi-throughput.md in the board repository).
  */
-#define S31C_TXP_MAX	80	/* 20 dBm, what the wiphy's channels declare */
-
 static int s31c_set_tx_power(struct wiphy *wiphy, struct wireless_dev *wdev, int radio_idx,
 			     enum nl80211_tx_power_setting type, int mbm)
 {
@@ -1846,6 +1879,8 @@ static int s31c_ndo_open(struct net_device *dev)
 	struct s31c *c = wiphy_priv(dev->ieee80211_ptr->wiphy);
 	int ret;
 
+	if (READ_ONCE(c->thermal_off))
+		return -EBUSY;
 	ret = s31c_cmd_sync(c, S31C_OPEN);
 	if (ret)
 		return ret;
@@ -1871,6 +1906,89 @@ static int s31c_ndo_stop(struct net_device *dev)
 	napi_disable(&c->napi);
 	skb_queue_purge(&c->rxq);
 	return 0;
+}
+
+/* ------------------------------------------------------------ thermal */
+
+/*
+ * Cooling device for a passive trip of the chip's thermal zone (the board's
+ * device tree maps it). Most of the heat under Wi-Fi traffic comes from the
+ * transmitter, so each state lowers the transmit power limit. Measured on a
+ * bare ESP32-S31-Zero under a continuous TCP upload, about 53 degrees idle:
+ * past 90 degrees and still rising at 20 dBm, 77 at 15, 69 at 8.5, 65 at
+ * 5 dBm; two busy CPUs alone give 66, and that part is not controlled here.
+ * The limit of "iw dev wlan0 set txpower" stays in force below the cap and
+ * comes back when the state returns to 0.
+ */
+static int s31c_cool_get_max_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	*state = ARRAY_SIZE(s31c_cool_txp) - 1;
+	return 0;
+}
+
+static int s31c_cool_get_cur_state(struct thermal_cooling_device *cdev, unsigned long *state)
+{
+	struct s31c *c = cdev->devdata;
+
+	*state = c->cool_state;
+	return 0;
+}
+
+static int s31c_cool_set_cur_state(struct thermal_cooling_device *cdev, unsigned long state)
+{
+	struct s31c *c = cdev->devdata;
+
+	if (state >= ARRAY_SIZE(s31c_cool_txp))
+		return -EINVAL;
+	if (state == c->cool_state)
+		return 0;
+	WRITE_ONCE(c->cool_state, state);
+	c->cool_sets++;
+	/* Down: the open command applies it. */
+	if (!c->up)
+		return 0;
+	return s31c_cmd_sync(c, S31C_COOL_TXP);
+}
+
+static const struct thermal_cooling_device_ops s31c_cool_ops = {
+	.get_max_state = s31c_cool_get_max_state,
+	.get_cur_state = s31c_cool_get_cur_state,
+	.set_cur_state = s31c_cool_set_cur_state,
+};
+
+static void s31c_cool_register(struct s31c *c)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, "esp,esp32s31-radio");
+
+	/* No node, or no thermal support: no cooling device. */
+	if (!np || !IS_ENABLED(CONFIG_THERMAL))
+		goto out;
+	c->cdev = thermal_of_cooling_device_register(np, "s31-wifi-txpower", c, &s31c_cool_ops);
+	if (IS_ERR(c->cdev)) {
+		pr_warn("no cooling device (%ld)\n", PTR_ERR(c->cdev));
+		c->cdev = NULL;
+	}
+out:
+	of_node_put(np);
+}
+
+/*
+ * The chip's thermal zone reached its critical trip. Poweroff does not cut
+ * the supply on these boards, so the transmitter is switched off here and
+ * now, before the orderly poweroff starts: wlan0 is closed (the library
+ * stops and the PHY is disabled) and cannot be opened again in this boot.
+ */
+void esp32s31_radio_thermal_off(void)
+{
+	struct s31c *c = s31c;
+
+	if (!c)
+		return;
+	WRITE_ONCE(c->thermal_off, true);
+	rtnl_lock();
+	dev_close(c->ndev);
+	rtnl_unlock();
+	pr_emerg("critical temperature: %s closed until the next boot\n", c->ndev->name);
 }
 
 /* ---------------------------------------------------- data path (stage 4) */
@@ -2236,6 +2354,9 @@ void s31c_stat(void)
 		c->port_authorized);
 	pr_info("stat: supplicant: wpa_sta_connect calls %u (refused by the join lock %u), EAPOL-Key frames received %u, sent %u, keys installed %u, handshakes completed %u\n",
 		hook[0], hook[1], hook[4], hook[5], hook[6], hook[7]);
+	pr_info("stat: thermal: cooling device %s, state %lu (set %lu times), transmit power limit asked %d now %d (0.25 dBm)%s\n",
+		c->cdev ? "registered" : "none", c->cool_state, c->cool_sets, c->txp_req,
+		c->txp_now, c->thermal_off ? ", CLOSED at the critical temperature" : "");
 }
 
 static long s31c_read_mac(void *arg)
@@ -2373,6 +2494,7 @@ int s31c_init(void)
 		goto err_ndev;
 	}
 	netif_carrier_off(ndev);
+	s31c_cool_register(c);
 	pr_info("%s registered on %s, station address from eFuse\n", ndev->name,
 		wiphy_name(wiphy));
 	return 0;
