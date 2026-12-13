@@ -62,13 +62,15 @@
  *
  * Data path (stage 4), the functions ESP-IDF's esp_netif glue uses
  * (components/esp_wifi/src/wifi_netif.c): ndo_start_xmit queues the frame
- * for the data thread s31r/data (a radio task on the radio CPU), which
+ * for the data thread s31r/data (a radio task, not on the radio CPU), which
  * calls esp_wifi_internal_tx(); the library copies the frame. Received frames
  * come through the callback registered with esp_wifi_internal_reg_rxcb() in
  * the library's Wi-Fi task; the frame is copied into an skb and queued, the
  * library's buffer goes back with esp_wifi_internal_free_rx_buffer() (in the
- * payload glue), and a threaded NAPI instance passes the skbs to the stack
- * with GRO, in batches. Both directions are Ethernet frames.
+ * payload glue), and a threaded NAPI instance, also off the radio CPU,
+ * passes the skbs to the stack with GRO. The Wi-Fi task and the radio
+ * interrupts fill the radio CPU under traffic. Both directions are Ethernet
+ * frames.
  * "cfg txforce 1" (carrier on, frames go to the library although not
  * associated) and "cfg rxinject N" (N synthetic ARP requests into the receive
  * function) exist to exercise the path without a network.
@@ -123,6 +125,7 @@
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <net/cfg80211.h>
+#include <net/sock.h>
 
 #include "esp32s31-radio.h"
 
@@ -138,6 +141,10 @@
 #define S31C_DISC_WAIT		(3 * HZ)	/* for the event after esp_wifi_disconnect */
 #define S31C_TXQ_MAX		32
 #define S31C_RXQ_MAX		256
+#define S31C_TX_BATCH		8	/* frames handed to the library before they are freed */
+#define S31C_TX_WAIT_US		500	/* between looks for a free transmit buffer */
+#define S31C_TX_RETRIES		300	/* that many looks: 150 to 300 ms, then the frame is dropped */
+#define S31C_TSQ_SHIFT		5	/* TCP may queue 1/32 s of data below itself */
 #define S31C_MAX_ETH		(ETH_FRAME_LEN + VLAN_HLEN)
 #define S31C_NR_EV		8
 #define S31C_ESP_ERR_NO_MEM	0x101
@@ -227,6 +234,7 @@ struct s31c {
 	wait_queue_head_t data_wq;
 	struct task_struct *data_thread;
 	struct napi_struct napi;	/* threaded: receive processing in batches */
+	unsigned int tx_batch, tsq_shift;
 
 	/* The key of "cfg psk", for the next connect request. */
 	struct mutex key_lock;
@@ -242,7 +250,7 @@ struct s31c {
 	unsigned long conn_wpa, conn_offload, conn_nokey, port_authorized;
 	unsigned long ev_conn, ev_disc, ev_stale, conn_frames;
 	unsigned int last_reason;
-	unsigned long tx_queued, tx_sent, tx_err, tx_nomem, tx_stops, tx_purged;
+	unsigned long tx_queued, tx_sent, tx_err, tx_nomem, tx_stops, tx_purged, tx_batched;
 	int tx_last_err;
 	unsigned long rx_frames, rx_polls, rx_overrun, rx_not_connected, rx_bad, rx_nomem, rx_injected;
 };
@@ -1765,6 +1773,15 @@ static netdev_tx_t s31c_ndo_xmit(struct sk_buff *skb, struct net_device *dev)
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
+	/*
+	 * TCP keeps about 1 ms of data (two frames at these rates) below itself
+	 * and sends more when a frame is freed. One frame at a time costs a
+	 * switch between TCP and the library for every frame, each into a cold
+	 * instruction cache. Let it queue more, as mac80211 does for the same
+	 * reason, so that both sides work in batches.
+	 */
+	if (c->tsq_shift && skb->sk && sk_fullsock(skb->sk))
+		sk_pacing_shift_update(skb->sk, c->tsq_shift);
 	skb_queue_tail(&c->txq, skb);
 	c->tx_queued++;
 	if (skb_queue_len(&c->txq) >= S31C_TXQ_MAX) {
@@ -1778,6 +1795,7 @@ static netdev_tx_t s31c_ndo_xmit(struct sk_buff *skb, struct net_device *dev)
 	return NETDEV_TX_OK;
 }
 
+/* Hands one frame to the library; the caller frees the skb. */
 static void s31c_tx_one(struct s31c *c, struct sk_buff *skb)
 {
 	int r = -ENOTCONN, tries = 0;
@@ -1786,11 +1804,18 @@ static void s31c_tx_one(struct s31c *c, struct sk_buff *skb)
 	if (c->tx_ok && (READ_ONCE(c->connected) || READ_ONCE(c->tx_force))) {
 		for (;;) {
 			r = s31w_tx(skb->data, skb->len);
-			/* No transmit buffer free: ESP-IDF's lwIP glue drops; try a little longer. */
-			if (r != S31C_ESP_ERR_NO_MEM || ++tries > 3)
+			/*
+			 * ESP_ERR_NO_MEM: all of the library's transmit buffers are
+			 * in use, the Wi-Fi task has not caught up. ESP-IDF's lwIP
+			 * glue drops the frame. Here the frames behind this one wait
+			 * in txq and the stack is stopped when that fills, so wait
+			 * for the Wi-Fi task instead, for up to 300 ms.
+			 */
+			if (r != S31C_ESP_ERR_NO_MEM || ++tries > S31C_TX_RETRIES ||
+			    !READ_ONCE(c->connected))
 				break;
 			c->tx_nomem++;
-			schedule_timeout_uninterruptible(1);
+			usleep_range_state(S31C_TX_WAIT_US, 2 * S31C_TX_WAIT_US, TASK_IDLE);
 		}
 	}
 	mutex_unlock(&c->tx_mutex);
@@ -1798,7 +1823,6 @@ static void s31c_tx_one(struct s31c *c, struct sk_buff *skb)
 		c->tx_sent++;
 		c->ndev->stats.tx_packets++;
 		c->ndev->stats.tx_bytes += skb->len;
-		dev_consume_skb_any(skb);
 		return;
 	}
 	if (c->tx_last_err != r || c->verbose)
@@ -1807,23 +1831,41 @@ static void s31c_tx_one(struct s31c *c, struct sk_buff *skb)
 	c->tx_last_err = r;
 	c->tx_err++;
 	c->ndev->stats.tx_errors++;
-	dev_kfree_skb_any(skb);
 }
 
-/* A radio task for good: hands the queued frames to the library. */
+/*
+ * A radio task for good: hands the queued frames to the library.
+ *
+ * The frames are freed a batch at a time and with bottom halves off. Freeing
+ * a TCP frame is what lets TCP send the next ones (tcp_wfree, TCP small
+ * queues). From a plain thread that wakes ksoftirqd for every frame and costs
+ * two context switches; with bottom halves off TCP's tasklet runs right here
+ * when they are switched on again and refills txq before this loop looks.
+ */
 static long s31c_data_loop(void *arg)
 {
 	struct s31c *c = arg;
+	struct sk_buff_head done;
 	struct sk_buff *skb;
+	unsigned int n;
 
+	__skb_queue_head_init(&done);
 	for (;;) {
 		wait_event_idle(c->data_wq, !skb_queue_empty(&c->txq));
-		skb = skb_dequeue(&c->txq);
-		if (!skb)
-			continue;
+		n = 0;
+		while (n < READ_ONCE(c->tx_batch) && (skb = skb_dequeue(&c->txq)) != NULL) {
+			s31c_tx_one(c, skb);
+			__skb_queue_tail(&done, skb);
+			n++;
+		}
 		if (netif_queue_stopped(c->ndev) && skb_queue_len(&c->txq) < S31C_TXQ_MAX / 2)
 			netif_wake_queue(c->ndev);
-		s31c_tx_one(c, skb);
+		if (n > 1)
+			c->tx_batched += n;
+		local_bh_disable();
+		while ((skb = __skb_dequeue(&done)) != NULL)
+			dev_consume_skb_any(skb);
+		local_bh_enable();
 		cond_resched();
 	}
 	return 0;
@@ -1938,6 +1980,17 @@ static void s31c_rx_inject(struct s31c *c, int n)
 	}
 }
 
+/* The CPU for network stack work: any online one that is not the radio CPU. */
+static int s31c_net_cpu(void)
+{
+	int cpu;
+
+	for_each_online_cpu(cpu)
+		if (cpu != s31k_radio_cpu())
+			return cpu;
+	return s31k_radio_cpu();
+}
+
 static const struct net_device_ops s31c_netdev_ops = {
 	.ndo_open = s31c_ndo_open,
 	.ndo_stop = s31c_ndo_stop,
@@ -1971,9 +2024,14 @@ int s31c_set(const char *what, int val)
 			netif_carrier_on(s31c->ndev);
 		else if (!READ_ONCE(s31c->connected))
 			netif_carrier_off(s31c->ndev);
-	} else if (!strcmp(what, "rxcpu")) {
-		/* For measurements: where the NAPI thread runs. */
-		struct task_struct *t = s31c->napi.thread;
+	} else if (!strcmp(what, "txbatch")) {
+		s31c->tx_batch = clamp(val, 1, S31C_TXQ_MAX);
+	} else if (!strcmp(what, "tsqshift")) {
+		/* 0: leave TCP's default (10, 1 ms); takes effect on new frames */
+		s31c->tsq_shift = clamp(val, 0, 10);
+	} else if (!strcmp(what, "datacpu") || !strcmp(what, "rxcpu")) {
+		/* For measurements: where the transmit thread or the NAPI thread runs. */
+		struct task_struct *t = what[0] == 'd' ? s31c->data_thread : s31c->napi.thread;
 
 		if (!t || val < 0 || val >= nr_cpu_ids || !cpu_online(val))
 			return -EINVAL;
@@ -2044,9 +2102,10 @@ void s31c_stat(void)
 	pr_info("stat: events connected %lu disconnected %lu (stale %lu, lost %u, pending %u), last reason %u, frames heard while connecting %lu\n",
 		c->ev_conn, c->ev_disc, c->ev_stale, c->ev_lost, c->ev_head - c->ev_tail,
 		c->last_reason, c->conn_frames);
-	pr_info("stat: tx queued %lu, sent %lu, errors %lu (last 0x%x), no-memory retries %lu, queue stops %lu, purged %lu, in queue %u, txforce %d\n",
-		c->tx_queued, c->tx_sent, c->tx_err, c->tx_last_err < 0 ? 0 : c->tx_last_err,
-		c->tx_nomem, c->tx_stops, c->tx_purged, skb_queue_len(&c->txq), c->tx_force);
+	pr_info("stat: tx queued %lu, sent %lu (%lu in batches), errors %lu (last 0x%x), waits for a buffer %lu, queue stops %lu, purged %lu, in queue %u, txforce %d, batch %u, tsq shift %u\n",
+		c->tx_queued, c->tx_sent, c->tx_batched, c->tx_err,
+		c->tx_last_err < 0 ? 0 : c->tx_last_err, c->tx_nomem, c->tx_stops, c->tx_purged,
+		skb_queue_len(&c->txq), c->tx_force, c->tx_batch, c->tsq_shift);
 	pr_info("stat: rx frames %lu (polls %lu, injected %lu), not connected %lu, bad length %lu, no memory %lu, queue full %lu, in queue %u\n",
 		c->rx_frames, c->rx_polls, c->rx_injected, c->rx_not_connected, c->rx_bad,
 		c->rx_nomem, c->rx_overrun, skb_queue_len(&c->rxq));
@@ -2100,6 +2159,8 @@ int s31c_init(void)
 	mutex_init(&c->tx_mutex);
 	mutex_init(&c->key_lock);
 	skb_queue_head_init(&c->txq);
+	c->tx_batch = S31C_TX_BATCH;
+	c->tsq_shift = S31C_TSQ_SHIFT;
 	skb_queue_head_init(&c->rxq);
 	init_waitqueue_head(&c->data_wq);
 	INIT_LIST_HEAD(&c->cmds);
@@ -2156,7 +2217,15 @@ int s31c_init(void)
 		kthread_stop(c->thread);
 		goto err_ndev;
 	}
-	kthread_bind(c->data_thread, s31k_radio_cpu());
+	/*
+	 * Under traffic the Wi-Fi task and the radio interrupts fill the radio
+	 * CPU, so the rest of the data path runs on another one: the transmit
+	 * calls (ESP-IDF makes them from its TCP/IP task, on either core) and
+	 * the NAPI thread. Measured with the transmit thread already moved:
+	 * 11.1 Mbit/s of TCP download and 4.6 of upload with the NAPI thread
+	 * here, 9.4 and 3.5 with it on the radio CPU.
+	 */
+	set_cpus_allowed_ptr(c->data_thread, cpumask_of(s31c_net_cpu()));
 	/* The NAPI thread takes its name from the device: settle "wlan%d" first. */
 	rtnl_lock();
 	ret = dev_alloc_name(ndev, ndev->name);
@@ -2169,12 +2238,7 @@ int s31c_init(void)
 	netif_threaded_enable(ndev);
 	netif_napi_add(ndev, &c->napi, s31c_poll);
 	if (c->napi.thread)
-		/*
-		 * On the radio CPU the thread only runs once the Wi-Fi task has
-		 * handed over everything it had, so it gets the frames in
-		 * batches, GRO merges them and TCP answers a batch with one ACK.
-		 */
-		set_cpus_allowed_ptr(c->napi.thread, cpumask_of(s31k_radio_cpu()));
+		set_cpus_allowed_ptr(c->napi.thread, cpumask_of(s31c_net_cpu()));
 	s31c = c;
 	WRITE_ONCE(s31k_scan_frame_cb, s31c_scan_frame);
 	WRITE_ONCE(s31k_sta_event_cb, s31c_sta_event);
