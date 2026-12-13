@@ -42,6 +42,7 @@
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
@@ -966,6 +967,8 @@ static DEFINE_PER_CPU(u32[33], s31k_irq_fp);
 /* What the handlers interrupted, and whether they used the F registers. */
 static unsigned long s31k_irq_from_user, s31k_irq_from_user_fs, s31k_irq_fp_dirty;
 static unsigned long s31k_irq_max_ns;
+static u64 s31k_irq_total_ns;
+static unsigned long s31k_irq_calls;
 
 static irqreturn_t s31k_irq_handler(int irq, void *dev)
 {
@@ -1009,6 +1012,8 @@ static irqreturn_t s31k_irq_handler(int irq, void *dev)
 	t0 = ktime_get_ns() - t0;
 	if (t0 > s31k_irq_max_ns)
 		s31k_irq_max_ns = t0;
+	s31k_irq_total_ns += t0;
+	s31k_irq_calls++;
 	if ((csr_read(CSR_SSTATUS) & SR_FS) == SR_FS_DIRTY)
 		s31k_irq_fp_dirty++;
 	csr_set(CSR_SSTATUS, SR_FS);
@@ -1475,6 +1480,8 @@ void s31k_stat(void)
 	pr_info("stat: handlers: longest %lu us, interrupted user mode %lu times (%lu with FS on), left FS dirty %lu times\n",
 		s31k_irq_max_ns / 1000, s31k_irq_from_user, s31k_irq_from_user_fs,
 		s31k_irq_fp_dirty);
+	pr_info("stat: handlers: %lu calls, %llu us in all\n", s31k_irq_calls,
+		div_u64(s31k_irq_total_ns, 1000));
 	pr_info("stat: task switches out of radio tasks %lu, with FS dirty %lu\n",
 		s31k_sched_outs, s31k_sched_out_dirty);
 	raw_spin_lock_irqsave(&s31k_task_lock, flags);

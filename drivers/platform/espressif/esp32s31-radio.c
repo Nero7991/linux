@@ -563,7 +563,7 @@ int s31r_wifi_down(void)
 static int s31r_wifi(char *args)
 {
 	int srx = 0, drx = 0, repeat = 1, r;
-	char *tok, *sub = NULL;
+	char *tok, *sub = NULL, *arg2 = NULL;
 
 	while ((tok = strsep(&args, " \t\n")) != NULL) {
 		if (!*tok || !strncmp(tok, "cpu", 3))
@@ -576,12 +576,46 @@ static int s31r_wifi(char *args)
 			continue;
 		if (!sub)
 			sub = tok;
+		else if (!arg2)
+			arg2 = tok;
 	}
 	if (!sub)
 		return -EINVAL;
 	/* While wlan0 is up the interface owns init, start and stop. */
-	if (s31c_is_up() && strcmp(sub, "scan") && strcmp(sub, "stat"))
+	if (s31c_is_up() && strcmp(sub, "scan") && strcmp(sub, "stat") &&
+	    strcmp(sub, "txstat") && strcmp(sub, "dump"))
 		return -EBUSY;
+	if (!strcmp(sub, "txstat") || !strcmp(sub, "dump")) {
+		/*
+		 * "wifi txstat on|off|get": the library's transmit statistics
+		 * for best effort traffic. "wifi dump N": the library prints
+		 * its own counters (N: 1 buffers, 2 rx/tx, 4 hardware, 8
+		 * diagnostics, 16 power save).
+		 */
+		u32 st[16] = { };
+
+		if (!s31r_wifi_started || !arg2)
+			return -EINVAL;
+		if (sub[0] == 'd') {
+			if (kstrtoint(arg2, 0, &r))
+				return -EINVAL;
+			r = s31w_statis_dump(r);
+			pr_info("wifi: esp_wifi_statis_dump %d\n", r);
+			return r ? -EIO : 0;
+		}
+		if (strcmp(arg2, "get")) {
+			r = s31w_txstat(!strcmp(arg2, "on"), st);
+			pr_info("wifi: tx statistics %s: %d\n", arg2, r);
+			return r ? -EIO : 0;
+		}
+		r = s31w_txstat(2, st);
+		pr_info("wifi: txstat (%d): enable %u complete %u success %u, edca retries %u, collisions %u, timeouts %u, failures %u, no memory %u, error a0 %u\n",
+			r, st[0], st[1], st[2], st[3], st[4], st[5], st[13], st[12], st[14]);
+		pr_info("wifi: txstat: acks %u, block acks %u (frames acknowledged in them %u, widest %u), round trip us min %u max %u total %u (mean %u)\n",
+			st[6], st[7], st[8], st[15], st[9], st[10], st[11],
+			st[1] ? st[11] / st[1] : 0);
+		return r ? -EIO : 0;
+	}
 	if (!strcmp(sub, "init"))
 		return s31r_wifi_init(srx, drx);
 	if (!strcmp(sub, "start"))
