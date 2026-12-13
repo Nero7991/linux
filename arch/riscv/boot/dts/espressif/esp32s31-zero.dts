@@ -28,6 +28,7 @@
 
 #include "esp32s31.dtsi"
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	model = "Waveshare ESP32-S31-Zero";
@@ -42,6 +43,51 @@
 		i2c0 = &i2c0;
 		serial0 = &uart0;
 		serial1 = &usb_jtag;
+	};
+
+	/*
+	 * The board has no heat sink. Measured in still air at room
+	 * temperature the die idles near 53 degrees with the radio on (37
+	 * with wlan0 down), reaches 66 with both CPUs busy and passes 90
+	 * within two minutes of a continuous upload at 20 dBm, still rising.
+	 *
+	 * Passive trip, 80 degrees: the radio lowers its transmit power limit
+	 * step by step (at 15 dBm the same upload settles at 77 degrees, at
+	 * 5 dBm at 65). 80 to 83 is what an hour of traffic in both
+	 * directions had reached without a fault.
+	 * Critical trip, 105 degrees: the radio is closed and the system
+	 * powers off. The datasheet gives no junction limit, only 85 degrees
+	 * ambient; 105 lies inside the sensor range that takes over above 80.
+	 * The reasoning and the measurements are in the board repository,
+	 * docs/thermal/2026-12-13_heat-under-wifi-traffic.md.
+	 */
+	thermal-zones {
+		chip-thermal {
+			polling-delay-passive = <2000>;
+			polling-delay = <5000>;
+			thermal-sensors = <&tsens>;
+
+			trips {
+				chip_passive: chip-passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				chip-critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&chip_passive>;
+					cooling-device = <&radio THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 
 	gpio-keys {

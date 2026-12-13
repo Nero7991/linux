@@ -97,6 +97,17 @@
 		};
 	};
 
+	/*
+	 * The Wi-Fi and Bluetooth radio. The driver finds its registers on
+	 * its own (drivers/platform/espressif); this node is what a thermal
+	 * zone refers to: the driver registers a cooling device on it whose
+	 * states lower the Wi-Fi transmit power limit.
+	 */
+	radio: radio {
+		compatible = "esp,esp32s31-radio";
+		#cooling-cells = <2>;
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <1>;
