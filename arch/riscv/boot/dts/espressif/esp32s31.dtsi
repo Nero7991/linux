@@ -86,11 +86,14 @@
 			linux,dma-default;
 			no-map;
 			/*
-			 * 128 KiB, was 256 KiB (0x40000). The radio driver's heap
-			 * uses internal SRAM 0x2f050000..0x2f070000 (the radio
-			 * libraries need memory at fixed physical addresses).
+			 * 64 KiB, was 256 KiB (0x40000). The rest of this part
+			 * of internal SRAM belongs to the radio driver, which
+			 * needs memory at fixed physical addresses:
+			 * 0x2f040000..0x2f050000 holds the radio code that
+			 * must not run from flash (S31_IRAM_BASE) and
+			 * 0x2f050000..0x2f070000 is the radio libraries' heap.
 			 */
-			reg = <0x2f030000 0x20000>;
+			reg = <0x2f030000 0x10000>;
 		};
 	};
 

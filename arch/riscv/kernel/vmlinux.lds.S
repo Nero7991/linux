@@ -8,6 +8,7 @@
 #define RUNTIME_DISCARD_EXIT
 
 #ifdef CONFIG_XIP_KERNEL
+#include <asm/esp32s31_radio_map.h>
 #include "vmlinux-xip.lds.S"
 #else
 
@@ -128,6 +129,23 @@ SECTIONS
 	.srodata : {
 		*(.srodata*)
 	}
+
+#ifdef CONFIG_ESP32S31_RADIO
+	/*
+	 * Radio code that runs from internal SRAM: stored here, linked at
+	 * S31_IRAM_BASE, copied by the radio driver (s31k_init).
+	 */
+	. = ALIGN(8);
+	__s31iram_load = .;
+	.s31iram S31_IRAM_BASE : AT(__s31iram_load - LOAD_OFFSET) {
+		__s31iram_start = .;
+		*(.s31iram)
+		. = ALIGN(8);
+		__s31iram_end = .;
+	}
+	ASSERT(SIZEOF(.s31iram) <= S31_IRAM_SIZE, "radio .s31iram does not fit its SRAM window")
+	. = __s31iram_load + SIZEOF(.s31iram);
+#endif
 
 	. = ALIGN(SECTION_ALIGN);
 	_data = .;

@@ -79,7 +79,8 @@
 
 /*
  * Internal SRAM that nothing else uses today: OpenSBI ends at 0x2f024000,
- * the DMA pool covers 0x2f030000..0x2f070000, the ROM keeps its stack at
+ * the DMA pool, the radio code and the radio heap cover 0x2f030000..0x2f070000
+ * (asm/esp32s31_radio_map.h, esp32s31-radio-osal.c), the ROM keeps its stack at
  * 0x2f07afb0..0x2f07cfb0 and its data above 0x2f07fc3c.
  */
 #define S31R_SRAM_CAL		0x2f070000

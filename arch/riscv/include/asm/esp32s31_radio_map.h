@@ -15,8 +15,7 @@
 
 #ifdef CONFIG_ESP32S31_RADIO
 
-#include <linux/errno.h>
-#include <linux/sizes.h>
+#include <linux/const.h>
 
 #define S31_RADIO_WINDOW_SIZE	SZ_4M	/* one Sv32 megapage each */
 #define S31_RADIO_WINDOWS					\
@@ -29,6 +28,20 @@
 		0x2f800000UL,	/* mask ROM */			\
 	}
 #define S31_RADIO_WINDOW_COUNT	6
+
+/*
+ * Internal SRAM for the radio code that ESP-IDF keeps in RAM (.s31iram of the
+ * payload, see vmlinux*.lds.S): linked at this address, stored with the kernel
+ * text, copied by the driver before any radio code runs. The range was the
+ * upper half of the DMA pool; esp32s31.dtsi must not hand it out.
+ */
+#define S31_IRAM_BASE		_AC(0x2f040000, UL)
+#define S31_IRAM_SIZE		_AC(0x00010000, UL)
+
+#if !defined(__ASSEMBLER__) && !defined(__ASSEMBLY__)
+
+#include <linux/errno.h>
+#include <linux/sizes.h>
 
 static inline int s31_radio_mmap_check(unsigned long addr, unsigned long len)
 {
@@ -49,6 +62,8 @@ static inline int s31_radio_mmap_check(unsigned long addr, unsigned long len)
  * searching, and again with the address it settled on.
  */
 #define arch_mmap_check(addr, len, flags)	s31_radio_mmap_check(addr, len)
+
+#endif /* not assembler, not a linker script */
 
 #endif /* CONFIG_ESP32S31_RADIO */
 #endif

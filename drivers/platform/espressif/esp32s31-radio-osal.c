@@ -45,6 +45,8 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/of_address.h>
+#include <asm/esp32s31_radio_map.h>
 #include <linux/preempt.h>
 #include <linux/random.h>
 #include <linux/sched.h>
@@ -62,7 +64,8 @@
 
 /*
  * Internal SRAM for the payload's heap. The DMA pool in the device tree was
- * cut to 0x2f030000..0x2f050000 to make room. Above 0x2f070000 are the
+ * cut to 0x2f030000..0x2f040000 to make room for it and for the radio code
+ * in SRAM (S31_IRAM_BASE). Above 0x2f070000 are the
  * stage 1a scratch areas, then the ROM stack and the ROM data.
  */
 #define S31K_SRAM_BASE		0x2f050000UL
@@ -1481,11 +1484,52 @@ void s31k_stat(void)
 	raw_spin_unlock_irqrestore(&s31k_task_lock, flags);
 }
 
+/*
+ * The payload's RAM-resident code (.s31iram): linked at S31_IRAM_BASE in
+ * internal SRAM, stored with the kernel text. Internal SRAM is not behind
+ * the cache, so nothing needs flushing. The range used to be the upper half
+ * of the DMA pool: with a device tree that still hands it out, the code
+ * would be overwritten, so the radio stays off.
+ */
+extern char __s31iram_load[], __s31iram_start[], __s31iram_end[];
+
+static int s31k_iram_install(void)
+{
+	size_t size = __s31iram_end - __s31iram_start;
+	struct device_node *np;
+	struct resource res;
+
+	if ((unsigned long)__s31iram_start != S31_IRAM_BASE || size > S31_IRAM_SIZE) {
+		pr_err("iram: linked at %p, %zu bytes: not the SRAM window\n", __s31iram_start, size);
+		return -EINVAL;
+	}
+	for_each_compatible_node(np, NULL, "shared-dma-pool") {
+		if (!of_address_to_resource(np, 0, &res) &&
+		    res.start < S31_IRAM_BASE + S31_IRAM_SIZE && res.end >= S31_IRAM_BASE) {
+			pr_err("iram: the device tree's %pOFn covers %pR, which the radio code needs; radio disabled\n",
+			       np, &res);
+			of_node_put(np);
+			return -EBUSY;
+		}
+	}
+	memcpy(__s31iram_start, __s31iram_load, size);
+	if (memcmp(__s31iram_start, __s31iram_load, size)) {
+		pr_err("iram: copy to SRAM did not verify\n");
+		return -EIO;
+	}
+	pr_info("iram: %zu bytes of radio code in internal SRAM at %p (window %lu bytes)\n", size,
+		__s31iram_start, S31_IRAM_SIZE);
+	return 0;
+}
+
 int s31k_init(void)
 {
 	static struct s31k_task *timer_task;
 	int ret;
 
+	ret = s31k_iram_install();
+	if (ret)
+		return ret;
 	preempt_notifier_inc();
 	s31k_pool = gen_pool_create(4, -1);
 	if (!s31k_pool)
