@@ -62,13 +62,13 @@
  *
  * Data path (stage 4), the functions ESP-IDF's esp_netif glue uses
  * (components/esp_wifi/src/wifi_netif.c): ndo_start_xmit queues the frame
- * for the data thread s31r/data (a radio task on the radio CPU), which calls
- * esp_wifi_internal_tx(); the library copies the frame. Received frames come
- * through the callback registered with esp_wifi_internal_reg_rxcb() in the
- * library's Wi-Fi task; the frame is copied into an skb, the library's buffer
- * goes back with esp_wifi_internal_free_rx_buffer() (in the payload glue) and
- * the skb goes to netif_rx(), through the data thread when the callback runs
- * with interrupts off. Both directions are Ethernet frames.
+ * for the data thread s31r/data (a radio task on the radio CPU), which
+ * calls esp_wifi_internal_tx(); the library copies the frame. Received frames
+ * come through the callback registered with esp_wifi_internal_reg_rxcb() in
+ * the library's Wi-Fi task; the frame is copied into an skb and queued, the
+ * library's buffer goes back with esp_wifi_internal_free_rx_buffer() (in the
+ * payload glue), and a threaded NAPI instance passes the skbs to the stack
+ * with GRO, in batches. Both directions are Ethernet frames.
  * "cfg txforce 1" (carrier on, frames go to the library although not
  * associated) and "cfg rxinject N" (N synthetic ARP requests into the receive
  * function) exist to exercise the path without a network.
@@ -137,6 +137,7 @@
 #define S31C_CONNECT_TIMEOUT	(20 * HZ)	/* no event from the library */
 #define S31C_DISC_WAIT		(3 * HZ)	/* for the event after esp_wifi_disconnect */
 #define S31C_TXQ_MAX		32
+#define S31C_RXQ_MAX		256
 #define S31C_MAX_ETH		(ETH_FRAME_LEN + VLAN_HLEN)
 #define S31C_NR_EV		8
 #define S31C_ESP_ERR_NO_MEM	0x101
@@ -225,6 +226,7 @@ struct s31c {
 	struct sk_buff_head txq, rxq;
 	wait_queue_head_t data_wq;
 	struct task_struct *data_thread;
+	struct napi_struct napi;	/* threaded: receive processing in batches */
 
 	/* The key of "cfg psk", for the next connect request. */
 	struct mutex key_lock;
@@ -242,7 +244,7 @@ struct s31c {
 	unsigned int last_reason;
 	unsigned long tx_queued, tx_sent, tx_err, tx_nomem, tx_stops, tx_purged;
 	int tx_last_err;
-	unsigned long rx_frames, rx_deferred, rx_not_connected, rx_bad, rx_nomem, rx_injected;
+	unsigned long rx_frames, rx_polls, rx_overrun, rx_not_connected, rx_bad, rx_nomem, rx_injected;
 };
 
 static struct s31c *s31c;
@@ -1724,6 +1726,7 @@ static int s31c_ndo_open(struct net_device *dev)
 		return ret;
 	c->up = true;
 	netif_carrier_off(dev);
+	napi_enable(&c->napi);
 	return 0;
 }
 
@@ -1739,6 +1742,9 @@ static int s31c_ndo_stop(struct net_device *dev)
 	set_bit(S31C_F_ABORT, &c->flags);
 	s31k_event_kick();
 	s31c_cmd_sync(c, S31C_STOP);
+	/* The library is stopped: nothing queues frames any more. */
+	napi_disable(&c->napi);
+	skb_queue_purge(&c->rxq);
 	return 0;
 }
 
@@ -1804,17 +1810,14 @@ static void s31c_tx_one(struct s31c *c, struct sk_buff *skb)
 	dev_kfree_skb_any(skb);
 }
 
-/* A radio task for good: transmits, and delivers frames received with interrupts off. */
+/* A radio task for good: hands the queued frames to the library. */
 static long s31c_data_loop(void *arg)
 {
 	struct s31c *c = arg;
 	struct sk_buff *skb;
 
 	for (;;) {
-		wait_event_idle(c->data_wq, !skb_queue_empty(&c->txq) ||
-				!skb_queue_empty(&c->rxq));
-		while ((skb = skb_dequeue(&c->rxq)) != NULL)
-			netif_rx(skb);
+		wait_event_idle(c->data_wq, !skb_queue_empty(&c->txq));
 		skb = skb_dequeue(&c->txq);
 		if (!skb)
 			continue;
@@ -1834,14 +1837,24 @@ static int s31c_data_thread(void *arg)
 	return ret;
 }
 
-/* One received Ethernet frame; the caller keeps its buffer. */
-static void s31c_rx_frame(struct s31c *c, const u8 *frame, u32 len, bool defer)
+/*
+ * One received Ethernet frame; the caller keeps its buffer. This runs in the
+ * Wi-Fi task on the radio CPU, which is the busiest thread under traffic, so
+ * it only copies the frame and queues it. The network stack's work is done by
+ * the NAPI thread on another CPU (s31c_poll).
+ */
+static void s31c_rx_frame(struct s31c *c, const u8 *frame, u32 len)
 {
 	struct sk_buff *skb;
 
 	if (len < ETH_HLEN || len > S31C_MAX_ETH) {
 		c->rx_bad++;
 		c->ndev->stats.rx_length_errors++;
+		return;
+	}
+	if (skb_queue_len(&c->rxq) >= S31C_RXQ_MAX) {
+		c->rx_overrun++;
+		c->ndev->stats.rx_dropped++;
 		return;
 	}
 	skb = netdev_alloc_skb_ip_align(c->ndev, len);
@@ -1851,18 +1864,28 @@ static void s31c_rx_frame(struct s31c *c, const u8 *frame, u32 len, bool defer)
 		return;
 	}
 	skb_put_data(skb, frame, len);
-	skb->protocol = eth_type_trans(skb, c->ndev);
 	c->rx_frames++;
-	c->ndev->stats.rx_packets++;
-	c->ndev->stats.rx_bytes += len;
-	if (defer) {
-		/* netif_rx() must not run with interrupts off in a task. */
-		c->rx_deferred++;
-		skb_queue_tail(&c->rxq, skb);
-		wake_up(&c->data_wq);
-	} else {
-		netif_rx(skb);
+	skb_queue_tail(&c->rxq, skb);
+	napi_schedule(&c->napi);
+}
+
+static int s31c_poll(struct napi_struct *napi, int budget)
+{
+	struct s31c *c = container_of(napi, struct s31c, napi);
+	struct sk_buff *skb;
+	int work = 0;
+
+	c->rx_polls++;
+	while (work < budget && (skb = skb_dequeue(&c->rxq)) != NULL) {
+		c->ndev->stats.rx_packets++;
+		c->ndev->stats.rx_bytes += skb->len;
+		skb->protocol = eth_type_trans(skb, c->ndev);
+		napi_gro_receive(napi, skb);
+		work++;
 	}
+	if (work < budget && napi_complete_done(napi, work) && !skb_queue_empty(&c->rxq))
+		napi_schedule(napi);
+	return work;
 }
 
 /* The library's receive callback (Wi-Fi task), through the payload. */
@@ -1876,7 +1899,7 @@ static void s31c_sta_rx(const u8 *frame, u32 len)
 		c->rx_not_connected++;
 		return;
 	}
-	s31c_rx_frame(c, frame, len, in_interrupt() || irqs_disabled());
+	s31c_rx_frame(c, frame, len);
 }
 
 /*
@@ -1907,10 +1930,10 @@ static void s31c_rx_inject(struct s31c *c, int n)
 		c->rx_injected++;
 		if (i & 1) {
 			local_irq_save(flags);
-			s31c_rx_frame(c, f, sizeof(f), true);
+			s31c_rx_frame(c, f, sizeof(f));
 			local_irq_restore(flags);
 		} else {
-			s31c_rx_frame(c, f, sizeof(f), false);
+			s31c_rx_frame(c, f, sizeof(f));
 		}
 	}
 }
@@ -1948,6 +1971,13 @@ int s31c_set(const char *what, int val)
 			netif_carrier_on(s31c->ndev);
 		else if (!READ_ONCE(s31c->connected))
 			netif_carrier_off(s31c->ndev);
+	} else if (!strcmp(what, "rxcpu")) {
+		/* For measurements: where the NAPI thread runs. */
+		struct task_struct *t = s31c->napi.thread;
+
+		if (!t || val < 0 || val >= nr_cpu_ids || !cpu_online(val))
+			return -EINVAL;
+		return set_cpus_allowed_ptr(t, cpumask_of(val));
 	} else if (!strcmp(what, "rxinject")) {
 		s31c_rx_inject(s31c, min(val, 1000));
 		return 0;
@@ -2017,9 +2047,9 @@ void s31c_stat(void)
 	pr_info("stat: tx queued %lu, sent %lu, errors %lu (last 0x%x), no-memory retries %lu, queue stops %lu, purged %lu, in queue %u, txforce %d\n",
 		c->tx_queued, c->tx_sent, c->tx_err, c->tx_last_err < 0 ? 0 : c->tx_last_err,
 		c->tx_nomem, c->tx_stops, c->tx_purged, skb_queue_len(&c->txq), c->tx_force);
-	pr_info("stat: rx frames %lu (deferred %lu, injected %lu), not connected %lu, bad length %lu, no memory %lu, in queue %u\n",
-		c->rx_frames, c->rx_deferred, c->rx_injected, c->rx_not_connected, c->rx_bad,
-		c->rx_nomem, skb_queue_len(&c->rxq));
+	pr_info("stat: rx frames %lu (polls %lu, injected %lu), not connected %lu, bad length %lu, no memory %lu, queue full %lu, in queue %u\n",
+		c->rx_frames, c->rx_polls, c->rx_injected, c->rx_not_connected, c->rx_bad,
+		c->rx_nomem, c->rx_overrun, skb_queue_len(&c->rxq));
 	s31w_ps_stat(ps);
 	pr_info("stat: power save %s (asked %s), library mode %d, set %lu times (%lu failed), phy enable calls %u, phy disable calls %u\n",
 		c->ps ? "on" : "off", c->ps_req ? "on" : "off", (int)ps[0], c->ps_sets,
@@ -2127,6 +2157,24 @@ int s31c_init(void)
 		goto err_ndev;
 	}
 	kthread_bind(c->data_thread, s31k_radio_cpu());
+	/* The NAPI thread takes its name from the device: settle "wlan%d" first. */
+	rtnl_lock();
+	ret = dev_alloc_name(ndev, ndev->name);
+	rtnl_unlock();
+	if (ret < 0) {
+		kthread_stop(c->thread);
+		kthread_stop(c->data_thread);
+		goto err_ndev;
+	}
+	netif_threaded_enable(ndev);
+	netif_napi_add(ndev, &c->napi, s31c_poll);
+	if (c->napi.thread)
+		/*
+		 * On the radio CPU the thread only runs once the Wi-Fi task has
+		 * handed over everything it had, so it gets the frames in
+		 * batches, GRO merges them and TCP answers a batch with one ACK.
+		 */
+		set_cpus_allowed_ptr(c->napi.thread, cpumask_of(s31k_radio_cpu()));
 	s31c = c;
 	WRITE_ONCE(s31k_scan_frame_cb, s31c_scan_frame);
 	WRITE_ONCE(s31k_sta_event_cb, s31c_sta_event);
