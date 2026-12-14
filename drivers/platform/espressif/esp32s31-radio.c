@@ -439,6 +439,14 @@ static int s31r_phy(char *args)
  *                                       connect; never logged; "cfg psk"
  *                                       alone forgets it
  *   echo "wpa selftest"          > ...  supplicant self-test (test vectors)
+ *
+ * For telling a transmitter problem from a link problem (while wlan0 is up):
+ *   echo "wifi txstat diag"      > ...  where the library's transmit exchanges
+ *                                       failed, the rate its rate control stood
+ *                                       at per frame, receive counters
+ *   echo "caldata"               > ...  the PHY calibration data of this boot
+ *   echo "anareg"                > ...  the analog registers the PHY sets up
+ *   echo "anaw BLOCK HOST REG VAL" > ... write one of them
  */
 
 /* CPU clock the boot chain sets (CPLL, 320 MHz); the ROM delay loop needs it. */
@@ -587,8 +595,10 @@ static int s31r_wifi(char *args)
 		return -EBUSY;
 	if (!strcmp(sub, "txstat") || !strcmp(sub, "dump")) {
 		/*
-		 * "wifi txstat on|off|get": the library's transmit statistics
-		 * for best effort traffic. "wifi dump N": the library prints
+		 * "wifi txstat on|off|get|diag": the library's transmit
+		 * statistics for best effort traffic ("diag": where the
+		 * exchanges fail, and receive counters by frame format, in
+		 * the log). "wifi dump N": the library prints
 		 * its own counters (N: 1 buffers, 2 rx/tx, 4 hardware, 8
 		 * diagnostics, 16 power save).
 		 */
@@ -604,7 +614,7 @@ static int s31r_wifi(char *args)
 			return r ? -EIO : 0;
 		}
 		if (strcmp(arg2, "get")) {
-			r = s31w_txstat(!strcmp(arg2, "on"), st);
+			r = s31w_txstat(!strcmp(arg2, "diag") ? 3 : !strcmp(arg2, "on"), st);
 			pr_info("wifi: tx statistics %s: %d\n", arg2, r);
 			return r ? -EIO : 0;
 		}
@@ -1062,6 +1072,53 @@ static int s31r_exec(char *line)
 	}
 	if (!strcmp(cmd, "ver")) {
 		pr_info("phy_version %s\n", get_phy_version_str());
+		return 0;
+	}
+	if (!strcmp(cmd, "anareg")) {
+		/*
+		 * The analog registers the PHY library configures (its
+		 * internal I2C master), 32 per block, for comparing boots.
+		 */
+		static u8 reg[16 * 32], blk[16];
+		int nb;
+
+		if (!s31r_wifi_started)
+			return -EINVAL;
+		nb = s31w_i2cdump(reg, blk);
+		for (i = 0; i < nb; i++)
+			pr_info("anareg block %3u: %*ph\n", blk[i], 32, reg + 32 * i);
+		return 0;
+	}
+	if (!strcmp(cmd, "anaw")) {
+		/* "anaw <block> <host> <register> <value>": write one of them. A probe. */
+		int v[4];
+
+		if (!s31r_wifi_started)
+			return -EINVAL;
+		for (i = 0; i < 4; i++) {
+			a = strsep(&line, " \t\n");
+			if (!a || kstrtoint(a, 0, &v[i]) || v[i] < 0 || v[i] > 255)
+				return -EINVAL;
+		}
+		pr_info("anaw block %d host %d register %d: wrote 0x%02x, reads 0x%02x\n",
+			v[0], v[1], v[2], v[3], s31w_i2cwrite(v[0], v[1], v[2], v[3]));
+		return 0;
+	}
+	if (!strcmp(cmd, "caldata")) {
+		/*
+		 * The calibration data of the last PHY start, as ESP-IDF would
+		 * store it (a full calibration runs at every start here). The
+		 * address in bytes 4 to 9 is not printed.
+		 */
+		static u8 cal[1904];
+		u32 count = 0;
+		int len = s31w_caldata(cal, sizeof(cal), &count);
+
+		memset(cal + 4, 0, min(len, 10) > 4 ? min(len, 10) - 4 : 0);
+		pr_info("caldata: %d bytes, stored %u times, crc32 %08x\n", len, count,
+			crc32_le(~0, cal, len));
+		print_hex_dump(KERN_INFO, "s31radio: caldata ", DUMP_PREFIX_OFFSET, 32, 1,
+			       cal, len, false);
 		return 0;
 	}
 	if (!strcmp(cmd, "phy"))
