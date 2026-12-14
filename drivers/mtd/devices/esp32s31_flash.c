@@ -524,6 +524,10 @@ static void s31flash_show_write(struct seq_file *m)
 {
 	const u32 *r = s31f.res;
 
+	if (!(s31f.caps & S31_FLASH_CAP_WRITE)) {
+		seq_puts(m, "write: this OpenSBI has no erase or program function; the write commands are refused\n");
+		return;
+	}
 	seq_printf(m, "write: range flash %08x length %08x%s, erases %lu, programs %lu, full cycles %lu\n",
 		   s31f.wr_base, s31f.wr_size,
 		   s31f.wr_stopped ? ", STOPPED after a failed verification" : "",
