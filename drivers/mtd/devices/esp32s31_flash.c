@@ -33,6 +33,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/proc_fs.h>
@@ -143,8 +144,11 @@ static struct {
 	bool wr_stopped;		/* a verification failed: no more writes */
 	u32 wr_bad_off;
 	unsigned long erases, programs, cycles;
-	u64 erase_irqoff_max, program_irqoff_max;
+	/* Interrupts off on the calling hart per erase and per program. */
+	u64 erase_irqoff_last, erase_irqoff_max, erase_irqoff_sum;
+	u64 program_irqoff_last, program_irqoff_max, program_irqoff_sum;
 	u32 erase_cyc_max, program_cyc_max;	/* command until the flash was idle */
+	u32 cycle_seed;				/* seed of the last cycle run */
 #endif
 } s31f;
 
@@ -376,6 +380,45 @@ static int s31flash_wr_fail(u32 off, const char *what)
 	return -EIO;
 }
 
+/*
+ * An erase or program that OpenSBI started and reported as failed (the write
+ * enable was not taken, the controller did not finish, a register was not
+ * restored) stops all writes as well. A request it refused before doing
+ * anything (-EINVAL, -EPERM, the other hart not held) does not: those are
+ * what the refusal tests send on purpose.
+ */
+static int s31flash_wr_op(unsigned long func, u32 off, u32 len, const char *what)
+{
+	int err = s31flash_op(func, off, len);
+
+	if (err == -EIO || err == -EUCLEAN) {
+		s31f.wr_stopped = true;
+		s31f.wr_bad_off = off;
+		pr_err("%s at flash %08x failed in OpenSBI (errno %d, SBI error %ld, step %u): no more writes until reboot\n",
+		       what, off, err, s31f.last_error,
+		       s31f.have_res ? s31f.res[RES_STEP] : 0);
+	}
+	return err;
+}
+
+/* Compare a range of the mapped window with a pattern, or with ff. */
+static int s31flash_check(u32 off, u32 len, bool erased, u32 pattern, u32 seed,
+			  u32 *bad)
+{
+	void __iomem *map = s31flash_map(off, len);
+	u32 i;
+
+	if (!map)
+		return -ENOMEM;
+	for (i = 0; i < len; i++)
+		if (readb(map + i) !=
+		    (erased ? 0xff : s31flash_pattern(pattern, off + i, seed)))
+			break;
+	iounmap(map);
+	*bad = off + i;
+	return i < len;
+}
+
 /* Erase one 4 KiB sector and check that the mapped window shows it erased. */
 static int s31flash_erase(u32 off)
 {
@@ -385,10 +428,12 @@ static int s31flash_erase(u32 off)
 
 	if (s31f.wr_stopped)
 		return -EROFS;
-	err = s31flash_op(S31_SBI_FLASH_ERASE4K, off, 0);
+	err = s31flash_wr_op(S31_SBI_FLASH_ERASE4K, off, 0, "erase");
 	if (err)
 		return err;
 	s31f.erases++;
+	s31f.erase_irqoff_last = s31f.irqoff_last;
+	s31f.erase_irqoff_sum += s31f.irqoff_last;
 	if (s31f.irqoff_last > s31f.erase_irqoff_max)
 		s31f.erase_irqoff_max = s31f.irqoff_last;
 	if (s31f.res[RES_W_CYC_WIP] > s31f.erase_cyc_max)
@@ -423,10 +468,12 @@ static int s31flash_program(u32 off, u32 len, u32 pattern, u32 seed)
 		if (s31flash_sbi(S31_SBI_FLASH_STAGE, i, w).error)
 			return -EIO;
 	}
-	err = s31flash_op(S31_SBI_FLASH_PROGRAM, off, len);
+	err = s31flash_wr_op(S31_SBI_FLASH_PROGRAM, off, len, "program");
 	if (err)
 		return err;
 	s31f.programs++;
+	s31f.program_irqoff_last = s31f.irqoff_last;
+	s31f.program_irqoff_sum += s31f.irqoff_last;
 	if (s31f.irqoff_last > s31f.program_irqoff_max)
 		s31f.program_irqoff_max = s31f.irqoff_last;
 	if (s31f.res[RES_W_CYC_WIP] > s31f.program_cyc_max)
@@ -440,17 +487,30 @@ static int s31flash_program(u32 off, u32 len, u32 pattern, u32 seed)
 	return memcmp(buf, back, len) ? s31flash_wr_fail(off, "program") : 0;
 }
 
-/* Erase the sector at off, fill it with a pattern, count times. */
-static int s31flash_cycle(u32 off, u32 count, u32 pattern)
+/*
+ * Erase the sector at off and fill it with a pattern, count times. Pass n
+ * uses seed + n, so the data of every pass can be regenerated from the seed
+ * that is shown. Each chunk is compared when it is written; the whole sector
+ * is compared once more at the end of the pass, which catches a program that
+ * disturbed a chunk written before it.
+ */
+static int s31flash_cycle(u32 off, u32 count, u32 pattern, u32 seed)
 {
-	u32 n, o;
+	u32 n, o, bad;
 	int err = 0;
 
+	s31f.cycle_seed = seed;
 	for (n = 0; n < count && !err; n++) {
 		err = s31flash_erase(off);
 		for (o = 0; o < S31_FLASH_SECTOR && !err; o += S31_FLASH_CHUNK)
 			err = s31flash_program(off + o, S31_FLASH_CHUNK,
-					       pattern, n);
+					       pattern, seed + n);
+		if (!err) {
+			err = s31flash_check(off, S31_FLASH_SECTOR, false,
+					     pattern, seed + n, &bad);
+			if (err > 0)
+				err = s31flash_wr_fail(bad, "sector after a full pass");
+		}
 		if (!err)
 			s31f.cycles++;
 		if (signal_pending(current))
@@ -470,9 +530,14 @@ static void s31flash_show_write(struct seq_file *m)
 		   s31f.erases, s31f.programs, s31f.cycles);
 	if (s31f.wr_stopped)
 		seq_printf(m, "write: first bad offset %08x\n", s31f.wr_bad_off);
-	seq_printf(m, "write: max interrupts off, ns: erase %llu, program %llu; max cycles until idle: erase %u, program %u\n",
-		   s31f.erase_irqoff_max, s31f.program_irqoff_max,
-		   s31f.erase_cyc_max, s31f.program_cyc_max);
+	seq_printf(m, "write: interrupts off per erase, ns: last %llu, mean %llu, max %llu; per program: last %llu, mean %llu, max %llu\n",
+		   s31f.erase_irqoff_last,
+		   s31f.erases ? div64_ul(s31f.erase_irqoff_sum, s31f.erases) : 0,
+		   s31f.erase_irqoff_max, s31f.program_irqoff_last,
+		   s31f.programs ? div64_ul(s31f.program_irqoff_sum, s31f.programs) : 0,
+		   s31f.program_irqoff_max);
+	seq_printf(m, "write: max CPU cycles from the command until the flash was idle: erase %u, program %u; seed of the last cycle run %u\n",
+		   s31f.erase_cyc_max, s31f.program_cyc_max, s31f.cycle_seed);
 	if (s31f.have_res && (r[RES_FUNC] == S31_SBI_FLASH_ERASE4K ||
 			      r[RES_FUNC] == S31_SBI_FLASH_PROGRAM))
 		seq_printf(m, "write: last %s: sr1 after write enable %02x, at the end %02x, cycles until the command bit cleared %u, until idle %u, status polls %u\n",
@@ -484,7 +549,7 @@ static void s31flash_show_write(struct seq_file *m)
 /*
  *   erase <offset>                          one 4 KiB sector
  *   program <offset> <length> [pattern]     1 to 64 bytes
- *   cycle <count> [pattern]                 erase and fill the first writable sector
+ *   cycle <count> [pattern] [seed]          erase and fill the first writable sector
  * Offsets are passed to OpenSBI as given; it refuses what lies outside its range.
  */
 static int s31flash_write_cmd(const char *buf)
@@ -503,13 +568,24 @@ static int s31flash_write_cmd(const char *buf)
 		return n < 2 ? -EINVAL : s31flash_program(a, b, c, 0);
 	}
 	if (!strncmp(buf, "cycle", 5)) {
-		n = sscanf(buf + 5, "%u %u", &a, &b);
-		return n < 1 ? -EINVAL : s31flash_cycle(s31f.wr_base, a, n == 2 ? b : 3);
+		n = sscanf(buf + 5, "%u %u %u", &a, &b, &c);
+		return n < 1 ? -EINVAL :
+		       s31flash_cycle(s31f.wr_base, a, n >= 2 ? b : 3, c);
 	}
 	return -EINVAL;
 }
+
+/* "reset" clears the counters, never the stop after a failed verification. */
+static void s31flash_reset_write(void)
+{
+	s31f.erases = s31f.programs = s31f.cycles = 0;
+	s31f.erase_irqoff_last = s31f.erase_irqoff_max = s31f.erase_irqoff_sum = 0;
+	s31f.program_irqoff_last = s31f.program_irqoff_max = s31f.program_irqoff_sum = 0;
+	s31f.erase_cyc_max = s31f.program_cyc_max = 0;
+}
 #else
 static inline void s31flash_show_write(struct seq_file *m) { }
+static inline void s31flash_reset_write(void) { }
 static inline int s31flash_write_cmd(const char *buf) { return -EINVAL; }
 #endif /* CONFIG_MTD_ESP32S31_FLASH_WRITE */
 
@@ -638,6 +714,7 @@ static ssize_t s31flash_write(struct file *file, const char __user *ubuf,
 		s31f.have_first = false;
 		memset(s31f.cyc_max, 0, sizeof(s31f.cyc_max));
 		s31f.park_max = s31f.irqoff_max = s31f.held_max = 0;
+		s31flash_reset_write();
 		err = 0;
 	} else {
 		err = s31flash_write_cmd(buf);
