@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: (GPL-2.0 OR MIT)
+/*
+ * Root filesystem window of the Waveshare ESP32-S31-Zero N32R32 when the
+ * boot loader maps the whole 32 MB flash.
+ *
+ * The SPL maps flash 0x100000 and up at 0x40000000. With the 4-byte address
+ * read path (U-Boot branch esp32s31-zero/flash-32mb) the window continues
+ * past 16 MB to 0x41efffff, flash 0x1ffffff. The root filesystem keeps its
+ * start, flash 0xc00000, and its window grows from 4 MiB to 16 MiB. The size
+ * has to be a power of two: physmap rounds a window down to one (the 20 MiB
+ * up to the end of the flash would also give 16 MiB). The last 4 MiB of the
+ * flash (0x1c00000, here 0x41b00000) stay unassigned.
+ *
+ * With an SPL that maps only 16 MB this tree still boots a root filesystem
+ * image of up to 4 MiB: nothing reads the window beyond the image. A larger
+ * image then reads flash 0x000000 (3-byte address wrap) from 0x40f00000 and
+ * the marker 0x0addbad0 from 0x41000000 on.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&{/soc} {
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	rootflash: flash@40b00000 {
+		compatible = "mtd-rom";
+		reg = <0x40b00000 0x01000000>;
+		bank-width = <4>;
+		linux,mtd-name = "rootfs";
+		#address-cells = <1>;
+		#size-cells = <1>;
+	};
+};
