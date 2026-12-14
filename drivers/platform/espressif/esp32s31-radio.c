@@ -447,6 +447,8 @@ static int s31r_phy(char *args)
  *   echo "caldata"               > ...  the PHY calibration data of this boot
  *   echo "anareg"                > ...  the analog registers the PHY sets up
  *   echo "anaw BLOCK HOST REG VAL" > ... write one of them
+ *   echo "cfg near 0|1"          > ...  transmit power cap close to the access
+ *                                       point (on by default)
  */
 
 /* CPU clock the boot chain sets (CPLL, 320 MHz); the ROM delay loop needs it. */

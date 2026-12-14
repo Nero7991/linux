@@ -155,11 +155,21 @@
 
 enum { S31C_OPEN, S31C_STOP, S31C_SCAN, S31C_CONNECT, S31C_DISCONNECT,
        S31C_EVENTS, S31C_WATCHDOG, S31C_SET_PS, S31C_GET_STA, S31C_SET_TXP,
-       S31C_COOL_TXP };
+       S31C_COOL_TXP, S31C_NEAR };
 enum { S31C_F_ABORT };
 enum { S31C_IDLE, S31C_CONNECTING, S31C_CONNECTED };
 
 #define S31C_TXP_MAX	80	/* 20 dBm, what the wiphy's channels declare */
+/*
+ * Close to the access point the transmit power limit is capped (see
+ * s31c_do_near): from a signal of S31C_NEAR_ON dBm up, until it falls to
+ * S31C_NEAR_OFF, each for S31C_NEAR_COUNT readings S31C_NEAR_PERIOD apart.
+ */
+#define S31C_NEAR_ON		(-30)
+#define S31C_NEAR_OFF		(-40)
+#define S31C_NEAR_TXP		20	/* 5 dBm, 0.25 dBm units */
+#define S31C_NEAR_COUNT		3
+#define S31C_NEAR_PERIOD	(2 * HZ)
 
 struct s31c_cmd {
 	struct list_head node;
@@ -244,6 +254,12 @@ struct s31c {
 	u8 cur_bssid[ETH_ALEN];		/* while connected; command thread writes */
 	int sta_rssi;			/* answer of S31C_GET_STA */
 	int txp_req, txp_now;		/* transmit power limit, 0.25 dBm; 0: library default */
+	bool near_en, near;		/* cap the limit close to the access point; capped now */
+	u8 near_count;			/* readings in a row on the other side of the threshold */
+	int near_rssi;			/* the last reading, dBm */
+	unsigned long near_next, near_sets;
+	bool near_kick;			/* a setting changed: look now */
+	bool near_next_once;		/* command thread: one look is due whatever the state */
 	struct thermal_cooling_device *cdev;
 	unsigned long cool_state;	/* index into s31c_cool_txp; thermal core */
 	bool cool_used;			/* a cooling state has lowered the limit before */
@@ -1319,6 +1335,9 @@ static int s31c_do_stop(struct s31c *c)
 		s31c_conn_frames(c, false);
 	if (c->lib_active)
 		s31c_lib_disconnect(c);
+	/* The next open starts without the cap of s31c_do_near. */
+	c->near = false;
+	c->near_count = 0;
 	ret = s31r_wifi_down();
 	s31c_do_events(c);
 	/* cfg80211 disconnects before it closes the interface; in case it did not: */
@@ -1350,8 +1369,9 @@ static const u8 s31c_cool_txp[] = { S31C_TXP_MAX, 60, 34, 20, 8 };
  */
 static void s31c_do_set_txp(struct s31c *c, struct s31c_cmd *cmd)
 {
-	int cap = s31c_cool_txp[min_t(unsigned long, READ_ONCE(c->cool_state),
-				      ARRAY_SIZE(s31c_cool_txp) - 1)];
+	int cool = s31c_cool_txp[min_t(unsigned long, READ_ONCE(c->cool_state),
+				       ARRAY_SIZE(s31c_cool_txp) - 1)];
+	int cap = c->near ? min(cool, S31C_NEAR_TXP) : cool;
 	int req = c->txp_req, now = 0, r;
 
 	/* 0 only reads: the library's default, as long as nothing lowered it. */
@@ -1370,8 +1390,51 @@ static void s31c_do_set_txp(struct s31c *c, struct s31c_cmd *cmd)
 	/* The thermal core moves the cap every few seconds: not logged. */
 	if (cmd && cmd->type == S31C_COOL_TXP)
 		return;
-	pr_info("tx power limit %d.%02d dBm%s\n", now / 4, (now % 4) * 25,
-		cap < S31C_TXP_MAX ? " (thermal)" : "");
+	pr_info("tx power limit %d.%02d dBm%s%s\n", now / 4, (now % 4) * 25,
+		cool < S31C_TXP_MAX ? " (thermal)" : "",
+		c->near ? " (access point close)" : "");
+}
+
+/*
+ * A station a metre from its access point gains nothing from 20 dBm and, on
+ * the board this was written on, loses most of its upload rate to it: the
+ * transmitter is not clean at full power (how unclean depends on a
+ * calibration that comes out differently at every boot), the rate control
+ * falls back to the lowest rates and the chip heats up. At a 5 dBm limit the
+ * same link ran at full rate in every boot. So while the access point is
+ * received at S31C_NEAR_ON dBm or more the limit is capped at 5 dBm; by the
+ * same path loss the access point then still receives the station some 50 dB
+ * above what its highest rates need. The cap goes when the signal has fallen
+ * to S31C_NEAR_OFF or the link is gone. "cfg near 0" in /proc/s31radio
+ * switches it off. It only ever lowers the limit.
+ */
+static void s31c_do_near(struct s31c *c)
+{
+	bool want = c->near;
+	int rssi = 0;
+
+	c->near_next = jiffies + S31C_NEAR_PERIOD;
+	c->near_next_once = false;
+	if (!c->near_en || c->state != S31C_CONNECTED) {
+		want = false;
+		c->near_count = 0;
+	} else if (!s31w_rssi(&rssi)) {
+		c->near_rssi = rssi;
+		if (c->near ? rssi <= S31C_NEAR_OFF : rssi >= S31C_NEAR_ON) {
+			if (++c->near_count >= S31C_NEAR_COUNT)
+				want = !c->near;
+		} else {
+			c->near_count = 0;
+		}
+	}
+	if (want == c->near)
+		return;
+	c->near = want;
+	c->near_count = 0;
+	c->near_sets++;
+	if (want)
+		pr_info("access point close (signal %d dBm): transmit power limit capped\n", rssi);
+	s31c_do_set_txp(c, NULL);
 }
 
 static void s31c_do_open(struct s31c *c, struct s31c_cmd *cmd)
@@ -1474,6 +1537,9 @@ static long s31c_exec(void *arg)
 	case S31C_COOL_TXP:
 		s31c_do_set_txp(c, cmd);
 		break;
+	case S31C_NEAR:
+		s31c_do_near(c);
+		break;
 	}
 	return 0;
 }
@@ -1489,14 +1555,30 @@ static int s31c_thread(void *arg)
 	for (;;) {
 		struct s31c_cmd internal = { .type = -1 };
 
+		/*
+		 * While connected, or capped, the signal is looked at every
+		 * S31C_NEAR_PERIOD (s31c_do_near).
+		 */
+		bool near = c->up && (c->near || (c->near_en && c->state == S31C_CONNECTED));
+
 		wait_event_idle_timeout(c->wq, !list_empty_careful(&c->cmds) ||
-					s31c_ev_pending(c),
-					c->state == S31C_CONNECTING ? HZ : MAX_SCHEDULE_TIMEOUT);
+					s31c_ev_pending(c) || READ_ONCE(c->near_kick),
+					c->state == S31C_CONNECTING ? HZ :
+					near ? S31C_NEAR_PERIOD : MAX_SCHEDULE_TIMEOUT);
+		if (READ_ONCE(c->near_kick)) {
+			WRITE_ONCE(c->near_kick, false);
+			c->near_next = jiffies;
+			c->near_next_once = true;
+		}
 		/* Station events first, so that commands see the state they belong to. */
 		if (s31c_ev_pending(c))
 			internal.type = S31C_EVENTS;
 		else if (c->state == S31C_CONNECTING && time_after(jiffies, c->conn_deadline))
 			internal.type = S31C_WATCHDOG;
+		else if (c->up && list_empty_careful(&c->cmds) &&
+			 time_after_eq(jiffies, c->near_next) &&
+			 (near || c->near_next_once))
+			internal.type = S31C_NEAR;
 		if (internal.type >= 0) {
 			mutex_lock(&s31r_lock);
 			s31k_run(s31c_exec, &internal, NULL);
@@ -2271,6 +2353,13 @@ int s31c_set(const char *what, int val)
 		if (!t || val < 0 || val >= nr_cpu_ids || !cpu_online(val))
 			return -EINVAL;
 		return set_cpus_allowed_ptr(t, cpumask_of(val));
+	} else if (!strcmp(what, "near")) {
+		/* The cap close to the access point; off takes effect at the next look. */
+		s31c->near_en = val;
+		WRITE_ONCE(s31c->near_kick, true);
+		wake_up(&s31c->wq);
+		pr_info("cap close to the access point %s\n", val ? "on" : "off");
+		return 0;
 	} else if (!strcmp(what, "rxinject")) {
 		s31c_rx_inject(s31c, min(val, 1000));
 		return 0;
@@ -2357,6 +2446,9 @@ void s31c_stat(void)
 	pr_info("stat: thermal: cooling device %s, state %lu (set %lu times), transmit power limit asked %d now %d (0.25 dBm)%s\n",
 		c->cdev ? "registered" : "none", c->cool_state, c->cool_sets, c->txp_req,
 		c->txp_now, c->thermal_off ? ", CLOSED at the critical temperature" : "");
+	pr_info("stat: cap close to the access point %s, %s (changed %lu times), last signal %d dBm (on from %d, off at %d)\n",
+		c->near_en ? "enabled" : "disabled", c->near ? "capping at 5 dBm" : "not capping",
+		c->near_sets, c->near_rssi, S31C_NEAR_ON, S31C_NEAR_OFF);
 }
 
 static long s31c_read_mac(void *arg)
@@ -2398,6 +2490,8 @@ int s31c_init(void)
 	mutex_init(&c->key_lock);
 	skb_queue_head_init(&c->txq);
 	c->tx_batch = S31C_TX_BATCH;
+	c->near_en = true;
+	c->near_next = jiffies;
 	c->tsq_shift = S31C_TSQ_SHIFT;
 	skb_queue_head_init(&c->rxq);
 	init_waitqueue_head(&c->data_wq);
