@@ -191,6 +191,7 @@ int s31w_txstat(int op, u32 *out);
 int s31w_caldata(u8 *out, int max, u32 *count);
 int s31w_i2cdump(u8 *out, u8 *blocks);
 int s31w_i2cwrite(int block, int host, int reg, int val);
+int s31w_xtalduty(int val, u8 *out);
 int s31w_txpower(int quarter_dbm, int *now);
 int s31w_scan_begin(const struct s31w_scan_req *req);
 int s31w_scan_stop(void);

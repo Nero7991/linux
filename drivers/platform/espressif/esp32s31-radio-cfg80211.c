@@ -260,6 +260,7 @@ struct s31c {
 	unsigned long near_next, near_sets;
 	bool near_kick;			/* a setting changed: look now */
 	bool near_next_once;		/* command thread: one look is due whatever the state */
+	u8 xtal_duty;			/* "cfg xtalduty": 0 leaves the PHY's calibration */
 	struct thermal_cooling_device *cdev;
 	unsigned long cool_state;	/* index into s31c_cool_txp; thermal core */
 	bool cool_used;			/* a cooling state has lowered the limit before */
@@ -1415,6 +1416,16 @@ static void s31c_do_near(struct s31c *c)
 
 	c->near_next = jiffies + S31C_NEAR_PERIOD;
 	c->near_next_once = false;
+	/*
+	 * The PHY writes its own calibration result again at every channel
+	 * change (seen after a reconnect), so a setting of "cfg xtalduty"
+	 * is written again here.
+	 */
+	if (c->xtal_duty) {
+		u8 d[5];
+
+		s31w_xtalduty(c->xtal_duty, d);
+	}
 	if (!c->near_en || c->state != S31C_CONNECTED) {
 		want = false;
 		c->near_count = 0;
@@ -1559,7 +1570,8 @@ static int s31c_thread(void *arg)
 		 * While connected, or capped, the signal is looked at every
 		 * S31C_NEAR_PERIOD (s31c_do_near).
 		 */
-		bool near = c->up && (c->near || (c->near_en && c->state == S31C_CONNECTED));
+		bool near = c->up && (c->near || ((c->near_en || c->xtal_duty) &&
+						  c->state == S31C_CONNECTED));
 
 		wait_event_idle_timeout(c->wq, !list_empty_careful(&c->cmds) ||
 					s31c_ev_pending(c) || READ_ONCE(c->near_kick),
@@ -2360,6 +2372,26 @@ int s31c_set(const char *what, int val)
 		wake_up(&s31c->wq);
 		pr_info("cap close to the access point %s\n", val ? "on" : "off");
 		return 0;
+	} else if (!strcmp(what, "xtalduty")) {
+		/*
+		 * The crystal duty setting for 2421 to 2459 MHz in place of the
+		 * one the PHY calibrated at this boot (1 to 63; 0: the
+		 * calibrated one again). Written now and again every
+		 * S31C_NEAR_PERIOD while connected. See s31w_xtalduty in the
+		 * payload. For measurements: nothing sets it by default.
+		 */
+		u8 d[5] = { };
+
+		if (!s31c->up)
+			return -ENETDOWN;
+		if (val < 0 || val > 63 || s31w_xtalduty(val, d))
+			return -EINVAL;
+		s31c->xtal_duty = val;
+		WRITE_ONCE(s31c->near_kick, true);
+		wake_up(&s31c->wq);
+		pr_info("xtal duty: %u asked (0: the calibrated %u), register now %u\n",
+			d[3], d[1], d[4]);
+		return 0;
 	} else if (!strcmp(what, "rxinject")) {
 		s31c_rx_inject(s31c, min(val, 1000));
 		return 0;
@@ -2449,6 +2481,13 @@ void s31c_stat(void)
 	pr_info("stat: cap close to the access point %s, %s (changed %lu times), last signal %d dBm (on from %d, off at %d)\n",
 		c->near_en ? "enabled" : "disabled", c->near ? "capping at 5 dBm" : "not capping",
 		c->near_sets, c->near_rssi, S31C_NEAR_ON, S31C_NEAR_OFF);
+	if (c->up) {
+		u8 d[5] = { };
+
+		s31w_xtalduty(-1, d);
+		pr_info("stat: xtal duty: calibrated at this boot %u (2421 to 2459 MHz) and %u (other channels), reset value %u, set by \"cfg xtalduty\" %u, register now %u\n",
+			d[1], d[2], d[0], d[3], d[4]);
+	}
 }
 
 static long s31c_read_mac(void *arg)
