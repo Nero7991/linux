@@ -209,6 +209,20 @@ config MTD_ESP32S31_FLASH_WRITE
 	  Needs an OpenSBI with the stage 1 functions. Say N unless you
 	  are running those tests.
 
+config MTD_ESP32S31_FLASH_MTD
+	bool "ESP32-S31 flash: MTD device over the storage window"
+	depends on MTD_ESP32S31_FLASH_WRITE
+	help
+	  Third stage: the storage window that OpenSBI reports (the top
+	  4 MiB of a 32 MB flash) as an MTD device named "data": NOR,
+	  4 KiB erase blocks, reads from the mapped flash window, writes
+	  and erases through OpenSBI in 64-byte chunks and 4 KiB sectors,
+	  each read back. For JFFS2 on /data.
+
+	  With an OpenSBI that accepts less than the window, writes
+	  outside what it accepts fail with an I/O error; with one that
+	  has no write functions the device is read only.
+
 config MTD_INTEL_DG
 	tristate "Intel Discrete Graphics non-volatile memory driver"
 	depends on AUXILIARY_BUS && MTD

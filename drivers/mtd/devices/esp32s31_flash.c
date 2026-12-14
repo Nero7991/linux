@@ -23,6 +23,14 @@
  * scratch sector), each verified through the mapped window. The first
  * verification that fails stops all further writes until the next boot.
  *
+ * With CONFIG_MTD_ESP32S31_FLASH_MTD the storage window is an MTD device as
+ * well, "data" (stage 2): NOR flash, 4 KiB erase blocks, byte writes. Reads
+ * are copies from the mapped window; a write is split into chunks of at most
+ * 64 bytes that do not cross a 256-byte page, one call into OpenSBI each; an
+ * erase is one call per 4 KiB sector. Every chunk and every sector is read
+ * back through the window. OpenSBI decides what may be written: a request it
+ * refuses comes back as an I/O error and changes nothing.
+ *
  * If OpenSBI has no flash functions (an older boot chain) the driver says so
  * once and does nothing.
  */
@@ -34,6 +42,7 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
+#include <linux/mtd/mtd.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/proc_fs.h>
@@ -149,6 +158,14 @@ static struct {
 	u64 program_irqoff_last, program_irqoff_max, program_irqoff_sum;
 	u32 erase_cyc_max, program_cyc_max;	/* command until the flash was idle */
 	u32 cycle_seed;				/* seed of the last cycle run */
+#endif
+#ifdef CONFIG_MTD_ESP32S31_FLASH_MTD
+	bool mtd_registered;
+	void __iomem *win;			/* the storage window, mapped once */
+	unsigned long mtd_reads, mtd_writes, mtd_erases;	/* requests */
+	u64 mtd_read_bytes, mtd_write_bytes;
+	unsigned long mtd_chunks, mtd_chunks_skipped, mtd_sectors;
+	unsigned long mtd_refused, mtd_errors;
 #endif
 } s31f;
 
@@ -449,11 +466,13 @@ static int s31flash_erase(u32 off)
 	return i < S31_FLASH_SECTOR ? s31flash_wr_fail(off + i, "erase") : 0;
 }
 
-/* Program up to 64 bytes of a pattern and compare through the mapped window. */
-static int s31flash_program(u32 off, u32 len, u32 pattern, u32 seed)
+/*
+ * Program up to 64 bytes: load OpenSBI's buffer word by word, then the call.
+ * The caller compares afterwards.
+ */
+static int s31flash_program_raw(u32 off, const u8 *data, u32 len)
 {
-	u8 buf[S31_FLASH_CHUNK] = {}, back[S31_FLASH_CHUNK];
-	void __iomem *map;
+	u8 buf[S31_FLASH_CHUNK] = {};
 	u32 i, w;
 	int err;
 
@@ -461,8 +480,7 @@ static int s31flash_program(u32 off, u32 len, u32 pattern, u32 seed)
 		return -EROFS;
 	if (len > S31_FLASH_CHUNK)
 		return -EINVAL;
-	for (i = 0; i < len; i++)
-		buf[i] = s31flash_pattern(pattern, off + i, seed);
+	memcpy(buf, data, len);
 	for (i = 0; i < S31_FLASH_CHUNK / 4; i++) {
 		memcpy(&w, buf + 4 * i, 4);
 		if (s31flash_sbi(S31_SBI_FLASH_STAGE, i, w).error)
@@ -478,6 +496,24 @@ static int s31flash_program(u32 off, u32 len, u32 pattern, u32 seed)
 		s31f.program_irqoff_max = s31f.irqoff_last;
 	if (s31f.res[RES_W_CYC_WIP] > s31f.program_cyc_max)
 		s31f.program_cyc_max = s31f.res[RES_W_CYC_WIP];
+	return 0;
+}
+
+/* Program up to 64 bytes of a pattern and compare through the mapped window. */
+static int s31flash_program(u32 off, u32 len, u32 pattern, u32 seed)
+{
+	u8 buf[S31_FLASH_CHUNK] = {}, back[S31_FLASH_CHUNK];
+	void __iomem *map;
+	u32 i;
+	int err;
+
+	if (len > S31_FLASH_CHUNK)
+		return -EINVAL;
+	for (i = 0; i < len; i++)
+		buf[i] = s31flash_pattern(pattern, off + i, seed);
+	err = s31flash_program_raw(off, buf, len);
+	if (err)
+		return err;
 
 	map = s31flash_map(off, len);
 	if (!map)
@@ -520,12 +556,231 @@ static int s31flash_cycle(u32 off, u32 count, u32 pattern, u32 seed)
 	return err;
 }
 
+#ifdef CONFIG_MTD_ESP32S31_FLASH_MTD
+/*
+ * The MTD device: the storage window and nothing else. Offsets of the device
+ * start at 0; the flash offset of the window is added here and only here.
+ */
+static struct mtd_info s31flash_mtd;
+
+/*
+ * Users of the device: every open of /dev/mtdN and every mount takes one
+ * reference through the MTD core. The raw commands of /proc keep off while
+ * there is one.
+ */
+static atomic_t s31flash_mtd_users;
+
+static int s31flash_mtd_get(struct mtd_info *mtd)
+{
+	atomic_inc(&s31flash_mtd_users);
+	return 0;
+}
+
+static void s31flash_mtd_put(struct mtd_info *mtd)
+{
+	atomic_dec(&s31flash_mtd_users);
+}
+
+static bool s31flash_mtd_busy(void)
+{
+	return atomic_read(&s31flash_mtd_users) > 0;
+}
+
+static int s31flash_mtd_read(struct mtd_info *mtd, loff_t from, size_t len,
+			     size_t *retlen, u_char *buf)
+{
+	/*
+	 * No call into OpenSBI: the window is ordinary mapped flash. The
+	 * mutex keeps a read from seeing a write of several chunks half done.
+	 */
+	mutex_lock(&s31flash_lock);
+	memcpy_fromio(buf, s31f.win + from, len);
+	s31f.mtd_reads++;
+	s31f.mtd_read_bytes += len;
+	mutex_unlock(&s31flash_lock);
+	*retlen = len;
+	return 0;
+}
+
+/* What OpenSBI refused before sending anything is an I/O error to MTD users. */
+static int s31flash_mtd_errno(int err)
+{
+	if (err == -EINVAL || err == -EPERM || err == -EOPNOTSUPP) {
+		s31f.mtd_refused++;
+		return -EIO;
+	}
+	s31f.mtd_errors++;
+	return err;
+}
+
+static int s31flash_mtd_write(struct mtd_info *mtd, loff_t to, size_t len,
+			      size_t *retlen, const u_char *buf)
+{
+	u8 old[S31_FLASH_CHUNK], want[S31_FLASH_CHUNK], back[S31_FLASH_CHUNK];
+	u32 pos = to, n, i;
+	size_t done = 0;
+	int err = 0;
+
+	mutex_lock(&s31flash_lock);
+	s31f.mtd_writes++;
+	while (done < len) {
+		/* One chunk: at most 64 bytes, not across a 256-byte page. */
+		n = min_t(size_t, len - done, S31_FLASH_CHUNK);
+		n = min_t(u32, n, S31_FLASH_PAGE - (pos % S31_FLASH_PAGE));
+
+		/* NOR: a program can only clear bits. */
+		memcpy_fromio(old, s31f.win + pos, n);
+		for (i = 0; i < n; i++)
+			want[i] = old[i] & buf[done + i];
+		if (!memcmp(old, want, n)) {
+			/* Nothing to clear: no call, no stop of the system. */
+			s31f.mtd_chunks_skipped++;
+		} else {
+			err = s31flash_program_raw(s31f.win_base + pos,
+						   buf + done, n);
+			if (err) {
+				err = s31flash_mtd_errno(err);
+				break;
+			}
+			s31f.mtd_chunks++;
+			memcpy_fromio(back, s31f.win + pos, n);
+			if (memcmp(back, want, n)) {
+				err = s31flash_wr_fail(s31f.win_base + pos,
+						       "program");
+				s31f.mtd_errors++;
+				break;
+			}
+		}
+		pos += n;
+		done += n;
+		s31f.mtd_write_bytes += n;
+		cond_resched();
+	}
+	mutex_unlock(&s31flash_lock);
+	*retlen = done;
+	return err;
+}
+
+static int s31flash_mtd_erase(struct mtd_info *mtd, struct erase_info *instr)
+{
+	u32 pos = instr->addr, end = instr->addr + instr->len;
+	int err = 0;
+
+	if (pos % S31_FLASH_SECTOR || instr->len % S31_FLASH_SECTOR)
+		return -EINVAL;
+
+	mutex_lock(&s31flash_lock);
+	s31f.mtd_erases++;
+	/*
+	 * One sector, one stop of both harts (24 ms on this part), and the
+	 * rest of the system runs in between. A sector that already reads
+	 * erased is erased all the same: after an interrupted erase it may
+	 * read ff and not hold.
+	 */
+	for (; pos < end; pos += S31_FLASH_SECTOR) {
+		err = s31flash_erase(s31f.win_base + pos);
+		if (err) {
+			err = s31flash_mtd_errno(err);
+			instr->fail_addr = pos;
+			break;
+		}
+		s31f.mtd_sectors++;
+		cond_resched();
+	}
+	mutex_unlock(&s31flash_lock);
+	return err;
+}
+
+static void s31flash_mtd_show(struct seq_file *m)
+{
+	if (!s31f.mtd_registered) {
+		seq_puts(m, "mtd: no device\n");
+		return;
+	}
+	seq_printf(m, "mtd: \"%s\" mtd%d, size %08llx, erase size %x, %s, users %d\n",
+		   s31flash_mtd.name, s31flash_mtd.index,
+		   (unsigned long long)s31flash_mtd.size, s31flash_mtd.erasesize,
+		   s31flash_mtd.flags & MTD_WRITEABLE ? "writable" : "read only",
+		   atomic_read(&s31flash_mtd_users));
+	seq_printf(m, "mtd: reads %lu (%llu bytes), writes %lu (%llu bytes; chunks programmed %lu, left out as nothing to clear %lu), erases %lu (%lu sectors), refused by OpenSBI %lu, other errors %lu\n",
+		   s31f.mtd_reads, s31f.mtd_read_bytes, s31f.mtd_writes,
+		   s31f.mtd_write_bytes, s31f.mtd_chunks, s31f.mtd_chunks_skipped,
+		   s31f.mtd_erases, s31f.mtd_sectors, s31f.mtd_refused,
+		   s31f.mtd_errors);
+}
+
+static void s31flash_mtd_reset(void)
+{
+	s31f.mtd_reads = s31f.mtd_writes = s31f.mtd_erases = 0;
+	s31f.mtd_read_bytes = s31f.mtd_write_bytes = 0;
+	s31f.mtd_chunks = s31f.mtd_chunks_skipped = s31f.mtd_sectors = 0;
+	s31f.mtd_refused = s31f.mtd_errors = 0;
+}
+
+/*
+ * The device covers the storage window as OpenSBI reports it. Without the
+ * write functions it is read only. If OpenSBI accepts less than the window
+ * (the stage 1 boot chain: one sector) the device is still the window, and
+ * writes outside what OpenSBI accepts fail with an I/O error.
+ */
+static void __init s31flash_mtd_init(void)
+{
+	struct mtd_info *mtd = &s31flash_mtd;
+	bool wr = s31f.caps & S31_FLASH_CAP_WRITE;
+
+	if (!s31f.win_size || s31f.win_size % S31_FLASH_SECTOR ||
+	    s31f.win_base < S31_FLASH_MAP_OFFSET) {
+		pr_err("storage window %08x length %08x cannot be an MTD device\n",
+		       s31f.win_base, s31f.win_size);
+		return;
+	}
+	s31f.win = ioremap(S31_FLASH_MAP_BASE + s31f.win_base -
+			   S31_FLASH_MAP_OFFSET, s31f.win_size);
+	if (!s31f.win)
+		return;
+
+	mtd->name = "data";
+	mtd->type = MTD_NORFLASH;
+	mtd->flags = wr ? MTD_CAP_NORFLASH : MTD_CAP_ROM;
+	mtd->size = s31f.win_size;
+	mtd->erasesize = S31_FLASH_SECTOR;
+	mtd->writesize = 1;
+	mtd->writebufsize = S31_FLASH_CHUNK;
+	mtd->owner = THIS_MODULE;
+	mtd->_read = s31flash_mtd_read;
+	/* Without MTD_WRITEABLE the MTD core refuses before calling these. */
+	mtd->_write = s31flash_mtd_write;
+	mtd->_erase = s31flash_mtd_erase;
+	mtd->_get_device = s31flash_mtd_get;
+	mtd->_put_device = s31flash_mtd_put;
+	if (mtd_device_register(mtd, NULL, 0)) {
+		pr_err("MTD device not registered\n");
+		iounmap(s31f.win);
+		s31f.win = NULL;
+		return;
+	}
+	s31f.mtd_registered = true;
+	pr_info("mtd%d \"%s\": flash %08x length %08x, 4 KiB sectors, %s\n",
+		mtd->index, mtd->name, s31f.win_base, s31f.win_size,
+		!wr ? "read only (OpenSBI has no write functions)" :
+		s31f.wr_base == s31f.win_base && s31f.wr_size == s31f.win_size ?
+		"writable" :
+		"writable only where OpenSBI accepts it, I/O error elsewhere");
+}
+#else
+static inline bool s31flash_mtd_busy(void) { return false; }
+static inline void s31flash_mtd_show(struct seq_file *m) { }
+static inline void s31flash_mtd_reset(void) { }
+static inline void s31flash_mtd_init(void) { }
+#endif /* CONFIG_MTD_ESP32S31_FLASH_MTD */
+
 static void s31flash_show_write(struct seq_file *m)
 {
 	const u32 *r = s31f.res;
 
 	if (!(s31f.caps & S31_FLASH_CAP_WRITE)) {
 		seq_puts(m, "write: this OpenSBI has no erase or program function; the write commands are refused\n");
+		s31flash_mtd_show(m);
 		return;
 	}
 	seq_printf(m, "write: range flash %08x length %08x%s, erases %lu, programs %lu, full cycles %lu\n",
@@ -548,21 +803,31 @@ static void s31flash_show_write(struct seq_file *m)
 			   r[RES_FUNC] == S31_SBI_FLASH_ERASE4K ? "erase" : "program",
 			   r[RES_W_SR_WEL], r[RES_W_SR_END], r[RES_W_CYC_CMD],
 			   r[RES_W_CYC_WIP], r[RES_W_POLLS]);
+	s31flash_mtd_show(m);
 }
 
 /*
  *   erase <offset>                          one 4 KiB sector
  *   program <offset> <length> [pattern]     1 to 64 bytes
- *   cycle <count> [pattern] [seed]          erase and fill the first writable sector
+ *   cycle <count> [pattern] [seed] [offset] erase and fill one sector
  * Offsets are passed to OpenSBI as given; it refuses what lies outside its range.
+ * "cycle" without an offset works only while the writable range is the one
+ * scratch sector of stage 1. With a larger range the sector must be named,
+ * and all three are refused while the MTD device is open or mounted: they
+ * would write underneath a filesystem.
  */
 static int s31flash_write_cmd(const char *buf)
 {
-	unsigned int a = 0, b = 0, c = 0;
+	unsigned int a = 0, b = 0, c = 0, d = 0;
 	int n;
 
 	if (!(s31f.caps & S31_FLASH_CAP_WRITE))
 		return -EOPNOTSUPP;
+	if (strncmp(buf, "erase", 5) && strncmp(buf, "program", 7) &&
+	    strncmp(buf, "cycle", 5))
+		return -EINVAL;
+	if (s31flash_mtd_busy())
+		return -EBUSY;
 	if (!strncmp(buf, "erase", 5)) {
 		n = sscanf(buf + 5, "%x", &a);
 		return n < 1 ? -EINVAL : s31flash_erase(a);
@@ -571,12 +836,15 @@ static int s31flash_write_cmd(const char *buf)
 		n = sscanf(buf + 7, "%x %u %u", &a, &b, &c);
 		return n < 2 ? -EINVAL : s31flash_program(a, b, c, 0);
 	}
-	if (!strncmp(buf, "cycle", 5)) {
-		n = sscanf(buf + 5, "%u %u %u", &a, &b, &c);
-		return n < 1 ? -EINVAL :
-		       s31flash_cycle(s31f.wr_base, a, n >= 2 ? b : 3, c);
+	n = sscanf(buf + 5, "%u %u %u %x", &a, &b, &c, &d);
+	if (n < 1)
+		return -EINVAL;
+	if (n < 4) {
+		if (s31f.wr_size != S31_FLASH_SECTOR)
+			return -EINVAL;
+		d = s31f.wr_base;
 	}
-	return -EINVAL;
+	return s31flash_cycle(d, a, n >= 2 ? b : 3, c);
 }
 
 /* "reset" clears the counters, never the stop after a failed verification. */
@@ -586,6 +854,7 @@ static void s31flash_reset_write(void)
 	s31f.erase_irqoff_last = s31f.erase_irqoff_max = s31f.erase_irqoff_sum = 0;
 	s31f.program_irqoff_last = s31f.program_irqoff_max = s31f.program_irqoff_sum = 0;
 	s31f.erase_cyc_max = s31f.program_cyc_max = 0;
+	s31flash_mtd_reset();
 }
 #else
 static inline void s31flash_show_write(struct seq_file *m) { }
@@ -814,6 +1083,7 @@ static int __init s31flash_init(void)
 			pr_info("erase and program accepted for flash %08x length %08x\n",
 				s31f.wr_base, s31f.wr_size);
 		}
+		s31flash_mtd_init();
 #endif
 	}
 	if (!proc_create("s31flash", 0600, NULL, &s31flash_proc_ops))
