@@ -196,6 +196,19 @@ config MTD_ESP32S31_FLASH
 	  This is the first stage: read-only commands, no MTD device yet.
 	  With an OpenSBI that lacks the functions the driver does nothing.
 
+config MTD_ESP32S31_FLASH_WRITE
+	bool "ESP32-S31 flash: erase and program of the scratch range"
+	depends on MTD_ESP32S31_FLASH
+	help
+	  Second stage: "erase", "program" and "cycle" commands in
+	  /proc/s31flash, for the range that OpenSBI accepts (it refuses
+	  everything else whatever this driver passes), each verified
+	  through the mapped flash window. For tests of the primitive on a
+	  scratch sector; there is still no MTD device.
+
+	  Needs an OpenSBI with the stage 1 functions. Say N unless you
+	  are running those tests.
+
 config MTD_INTEL_DG
 	tristate "Intel Discrete Graphics non-volatile memory driver"
 	depends on AUXILIARY_BUS && MTD
