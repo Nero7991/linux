@@ -335,6 +335,17 @@ unlock:
 	 */
 	flush_tlb_all();
 #else
+	/*
+	 * The rv32 linear mapping can consist of megapages (best_map_size()) and
+	 * there is no code to split one here: changing a leaf would change 4 MiB.
+	 */
+	if (!IS_ENABLED(CONFIG_XIP_KERNEL) && !IS_ENABLED(CONFIG_STRICT_KERNEL_RWX) &&
+	    is_linear_mapping(start)) {
+		mmap_write_unlock(&init_mm);
+		WARN_ONCE(1, "set_memory on the megapage linear mapping is not supported\n");
+		return -EOPNOTSUPP;
+	}
+
 	ret =  walk_kernel_page_table_range(start, end, &pageattr_ops, NULL,
 				     &masks);
 

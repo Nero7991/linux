@@ -758,7 +758,19 @@ static uintptr_t __meminit best_map_size(phys_addr_t pa, uintptr_t va, phys_addr
 	    !(pa & (PUD_SIZE - 1)) && !(va & (PUD_SIZE - 1)) && size >= PUD_SIZE)
 		return PUD_SIZE;
 
-	if (IS_ENABLED(CONFIG_64BIT) &&
+	/*
+	 * On rv32 the kernel runs from the linear mapping unless it is XIP. With
+	 * 4 KiB pages there, an atomic instruction (AMO, LR/SC) that sits within
+	 * 16 bytes of the end of a page is not atomic on the ESP32-S31 (chip
+	 * revision v0.0) whenever the instruction prefetch behind it needs a
+	 * page-table walk for the next page: the other hart's store to the same
+	 * word in between is lost. One megapage translation for the whole kernel
+	 * text avoids the walk. Without STRICT_KERNEL_RWX nothing has to change
+	 * the protection of single pages of the linear mapping (set_memory
+	 * refuses to, see __set_memory()).
+	 */
+	if ((IS_ENABLED(CONFIG_64BIT) ||
+	     (!IS_ENABLED(CONFIG_XIP_KERNEL) && !IS_ENABLED(CONFIG_STRICT_KERNEL_RWX))) &&
 	    !(pa & (PMD_SIZE - 1)) && !(va & (PMD_SIZE - 1)) && size >= PMD_SIZE)
 		return PMD_SIZE;
 
