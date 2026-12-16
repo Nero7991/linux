@@ -27,6 +27,11 @@
 		clock-frequency = <40000000>;
 	};
 
+	/*
+	 * The HP cores also implement F, Zcmp, Zcmt and Espressif's Xesploop and
+	 * Xespv (datasheet 4.1.1.1). Linux has no binding for Zcmp and Zcmt and does
+	 * not use the others; the kernel and user space are built soft-float.
+	 */
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -36,10 +41,11 @@
 			device_type = "cpu";
 			reg = <0>;
 			compatible = "riscv";
-			riscv,isa = "rv32imac_zicsr_zifencei";
+			riscv,isa = "rv32imac_zicsr_zifencei_zba_zbb_zbs_zca_zcb";
 			riscv,isa-base = "rv32i";
 			riscv,isa-extensions = "i", "m", "a", "c", "zicsr",
-					       "zifencei";
+					       "zifencei", "zba", "zbb", "zbs",
+					       "zca", "zcb";
 			mmu-type = "riscv,sv32";
 			clocks = <&clk ESP_S31_CLK_CPU>;
 
@@ -55,10 +61,11 @@
 			device_type = "cpu";
 			reg = <1>;
 			compatible = "riscv";
-			riscv,isa = "rv32imac_zicsr_zifencei";
+			riscv,isa = "rv32imac_zicsr_zifencei_zba_zbb_zbs_zca_zcb";
 			riscv,isa-base = "rv32i";
 			riscv,isa-extensions = "i", "m", "a", "c", "zicsr",
-					       "zifencei";
+					       "zifencei", "zba", "zbb", "zbs",
+					       "zca", "zcb";
 			mmu-type = "riscv,sv32";
 			clock-frequency = <320000000>;
 
