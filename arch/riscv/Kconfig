@@ -574,6 +574,19 @@ config RISCV_ISA_C
 
 	  If you don't know what to do here, say Y.
 
+config RISCV_ISA_EXTRA_MARCH
+	string "Extra extensions the whole kernel is compiled for"
+	default ""
+	help
+	  Multi-letter extensions appended to -march for every C and assembly
+	  file of the kernel, starting with an underscore, for example
+	  "_zba_zbb_zbs_zcb". The compiler then uses them anywhere, not only
+	  in code patched in by alternatives, so the kernel runs only on harts
+	  that implement them. Nothing checks this at boot: declare the same
+	  extensions in the device tree and use it only for one known chip.
+
+	  If you don't know what to do here, leave it empty.
+
 config RISCV_ISA_SUPM
 	bool "Supm extension for userspace pointer masking"
 	depends on 64BIT

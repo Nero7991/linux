@@ -81,6 +81,9 @@ riscv-march-$(CONFIG_TOOLCHAIN_HAS_ZACAS) := $(riscv-march-y)_zacas
 # Check if the toolchain supports Zabha
 riscv-march-$(CONFIG_TOOLCHAIN_HAS_ZABHA) := $(riscv-march-y)_zabha
 
+# Extensions the kernel is built for unconditionally (CONFIG_RISCV_ISA_EXTRA_MARCH).
+riscv-march-y := $(riscv-march-y)$(patsubst "%",%,$(CONFIG_RISCV_ISA_EXTRA_MARCH))
+
 # Remove F,D,V from isa string for all. Keep extensions between "fd" and "v" by
 # matching non-v and non-multi-letter extensions out with the filter ([^v_]*)
 KBUILD_CFLAGS += -march=$(shell echo $(riscv-march-y) | sed -E 's/(rv32ima|rv64ima)fd([^v_]*)v?/\1\2/')
