@@ -27,6 +27,8 @@ int s31k_wait_event_or(int id, unsigned long *word, int bit, unsigned int timeou
 void s31k_event_kick(void);
 int s31k_radio_cpu(void);
 void s31k_mem(u32 *sram_used, u32 *sram_peak, u32 *km_live);
+void s31k_mem_show(bool reset);
+int s31k_mem_set(const char *what, u32 val);
 extern void (*s31k_scan_frame_cb)(u32 type, const u8 *frame, u32 len, const u8 *sender,
 				  int rssi, u32 channel, u64 tsf);
 

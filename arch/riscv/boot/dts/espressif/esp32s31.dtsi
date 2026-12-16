@@ -98,7 +98,8 @@
 			 * needs memory at fixed physical addresses:
 			 * 0x2f040000..0x2f050000 holds the radio code that
 			 * must not run from flash (S31_IRAM_BASE) and
-			 * 0x2f050000..0x2f070000 is the radio libraries' heap.
+			 * 0x2f050000..0x2f07c600 is the radio libraries' heap
+			 * (drivers/platform/espressif/esp32s31-radio-osal.c).
 			 */
 			reg = <0x2f030000 0x10000>;
 		};

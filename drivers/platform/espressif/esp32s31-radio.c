@@ -14,12 +14,18 @@
  *   echo "ver"         > ...    print the PHY library version string
  *   echo "phy [MODE] [kstack|kmstack] [kmcal] [xN] [fresh]" > ...
  *                               run register_chipv7_phy (MODE 2 = full cal),
- *                               N times; stack and calibration data default
- *                               to internal SRAM, the options move them to
- *                               the thread stack or kmalloc memory (PSRAM);
+ *                               N times; stack and calibration data are
+ *                               kmalloc memory (PSRAM), "kstack" runs it on
+ *                               the thread stack (internal SRAM is the
+ *                               radio heap's now: "sram" is refused);
  *                               "fresh" restores the payload's memory before
  *                               each call so that every call calibrates
  *   cat /proc/s31radio_cal      calibration data of the last run
+ *   echo "mem [reset]" > ...    the radio heap in internal SRAM: blocks, use
+ *                               by internal and ordinary requests, peaks, and
+ *                               the library call sites it could not serve
+ *   echo "cfg sramres N" > ...  ordinary requests leave N bytes of the radio
+ *                               heap to internal ones (0: they do not)
  *   echo "ftest"       > ...    execute one F instruction, report sstatus.FS
  *   echo "pc"          > ...    program counter and stack pointer of both
  *                               cores from the SoC bus monitor (works while
@@ -78,15 +84,10 @@
 #define BM_LOCKUP0		0x68	/* cause, tval, iaddr, priv; then a second set */
 
 /*
- * Internal SRAM that nothing else uses today: OpenSBI ends at 0x2f024000,
- * the DMA pool, the radio code and the radio heap cover 0x2f030000..0x2f070000
- * (asm/esp32s31_radio_map.h, esp32s31-radio-osal.c), the ROM keeps its stack at
- * 0x2f07afb0..0x2f07cfb0 and its data above 0x2f07fc3c.
+ * The stage 1a "phy" command used to run on a stack and with calibration
+ * data in internal SRAM at 0x2f070000..0x2f07a000. That range belongs to the
+ * radio heap now (esp32s31-radio-osal.c); the command uses kmalloc memory.
  */
-#define S31R_SRAM_CAL		0x2f070000
-#define S31R_SRAM_STACK_LO	0x2f072000
-#define S31R_SRAM_STACK_HI	0x2f07a000
-
 #define S31R_CAL_SIZE		1904	/* sizeof(esp_phy_calibration_data_t) */
 #define S31R_KM_STACK_SIZE	(32 * 1024)
 
@@ -312,8 +313,8 @@ static void s31r_modem_clk(const char *opt)
 
 static int s31r_phy(char *args)
 {
-	enum { ST_SRAM, ST_THREAD, ST_KMALLOC } st = ST_SRAM;
-	bool kmcal = false, fresh = false;
+	enum { ST_THREAD, ST_KMALLOC } st = ST_KMALLOC;
+	bool kmcal = true, fresh = false;
 	void *km_stack = NULL, *km_cal = NULL, *cal, *stack_top = NULL;
 	int mode = 2, ret, repeat = 1, i, j, nonzero;
 	unsigned long status, status_after;
@@ -329,6 +330,8 @@ static int s31r_phy(char *args)
 			st = ST_KMALLOC;
 		else if (!strcmp(tok, "kmcal"))
 			kmcal = true;
+		else if (!strcmp(tok, "sram"))
+			return -EBUSY;	/* the range is the radio heap's now */
 		else if (!strcmp(tok, "fresh"))
 			fresh = true;
 		else if (!strncmp(tok, "cpu", 3))
@@ -345,8 +348,7 @@ static int s31r_phy(char *args)
 			return -ENOMEM;
 		cal = km_cal;
 	} else {
-		cal = (void *)S31R_SRAM_CAL;
-		memset(cal, 0, S31R_CAL_SIZE);
+		return -EINVAL;
 	}
 	if (st == ST_KMALLOC) {
 		km_stack = kmalloc(S31R_KM_STACK_SIZE, GFP_KERNEL);
@@ -355,15 +357,13 @@ static int s31r_phy(char *args)
 			return -ENOMEM;
 		}
 		stack_top = km_stack + S31R_KM_STACK_SIZE;
-	} else if (st == ST_SRAM) {
-		stack_top = (void *)S31R_SRAM_STACK_HI;
 	}
 
 	pr_info("phy: rom words %08x %08x, version %s\n", rd(ROM_BASE + 0x10),
 		rd(ROM_BASE + 0x14), get_phy_version_str());
 	pr_info("phy: calling register_chipv7_phy(init=%p cal=%p mode=%d) stack=%s cpu%d\n",
 		s31r_phy_init_data, cal, mode,
-		st == ST_SRAM ? "sram" : st == ST_THREAD ? "thread" : "kmalloc",
+		st == ST_THREAD ? "thread" : "kmalloc",
 		raw_smp_processor_id());
 
 
@@ -1189,7 +1189,15 @@ static int s31r_exec(char *line)
 		b = strsep(&line, " \t\n");
 		if (!a || !b || kstrtou32(b, 0, &val))
 			return -EINVAL;
+		if (!strcmp(a, "sramres"))
+			return s31k_mem_set(a, val);
 		return s31c_set(a, val);
+	}
+	if (!strcmp(cmd, "mem")) {
+		/* "mem": the radio heap by kind of request; "mem reset" also clears peaks. */
+		a = strsep(&line, " \t\n");
+		s31k_mem_show(a && !strcmp(a, "reset"));
+		return 0;
 	}
 	if (!strcmp(cmd, "loglevel")) {
 		a = strsep(&line, " \t\n");

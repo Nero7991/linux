@@ -17,8 +17,9 @@
  *                where FreeRTOS allows it
  *   timers       hrtimer that hands the callback to a kernel thread, as
  *                ESP-IDF's esp_timer task does
- *   malloc       gen_pool over a block of internal SRAM, kmalloc as overflow
- *                for requests that do not insist on internal memory
+ *   malloc       gen_pool over one or two blocks of internal SRAM, kmalloc
+ *                as overflow for requests that do not insist on internal
+ *                memory
  *   critical sections
  *                one nesting lock with interrupts off
  *   interrupts   the library's (cpu interrupt number, matrix source) pairs
@@ -35,6 +36,8 @@
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <asm/irq_regs.h>
+#include <asm/sbi.h>
+#include <linux/sizes.h>
 #include <linux/ptrace.h>
 #include <linux/irq.h>
 #include <linux/irqdomain.h>
@@ -64,14 +67,31 @@
 #define S31K_BLOCK		0xffffffffU
 
 /*
- * Internal SRAM for the payload's heap. The DMA pool in the device tree was
- * cut to 0x2f030000..0x2f040000 to make room for it and for the radio code
- * in SRAM (S31_IRAM_BASE). Above 0x2f070000 are the
- * stage 1a scratch areas, then the ROM stack and the ROM data.
+ * Internal SRAM for the payload's heap, two blocks.
+ *
+ * Block A, 0x2f050000..0x2f07c600, always. The DMA pool in the device tree
+ * was cut to 0x2f030000..0x2f040000 to make room for it and for the radio
+ * code in SRAM (S31_IRAM_BASE). Above 0x2f070000 the mask ROM (rev 0 ROM
+ * ELF) keeps its download mode buffers (g_shared_buffers,
+ * 0x2f068d00..0x2f07a600) and the boot stack of CPU 0
+ * (0x2f07a600..0x2f07c600): both are used before the second stage boot
+ * loader runs and never again until a reset. Not used: the boot stack of
+ * CPU 1 (0x2f07c600..0x2f07e600), which the ROM runs on each time OpenSBI
+ * starts that hart, and the ROM's data and bss (0x2f07e600..0x2f080000),
+ * which ROM functions use at run time.
+ *
+ * Block B, from the end of OpenSBI's M-mode region up to the DMA pool, only
+ * when OpenSBI says where that end is (vendor SBI function
+ * S31_SBI_SRAM_FREE_BASE). An OpenSBI that does not know the call keeps
+ * 0x2f000000..0x2f030000 out of S-mode's reach (PMP), and block B is not
+ * used.
  */
 #define S31K_SRAM_BASE		0x2f050000UL
-#define S31K_SRAM_SIZE		0x00020000UL
+#define S31K_SRAM_SIZE		0x0002c600UL
+#define S31K_SRAM_B_END		0x2f030000UL
+#define S31K_SRAM_B_MIN		0x2f010000UL	/* below this the answer is not believed */
 #define S31K_SRAM_HDR		16
+#define S31_SBI_SRAM_FREE_BASE	0x20
 
 #define S31K_STACK_SIZE		(16 * 1024)
 #define S31K_CMD_STACK_SIZE	(32 * 1024)
@@ -1145,7 +1165,8 @@ void s31k_ints_off(u32 mask)
 struct s31k_hdr {
 	u32 size;	/* bytes taken from the pool, header included */
 	u32 magic;
-	u32 pad[2];
+	u32 internal;	/* the request insisted on internal memory */
+	u32 ra;		/* the library's call site */
 };
 
 #define S31K_HDR_MAGIC	0x53333148
@@ -1153,14 +1174,75 @@ struct s31k_hdr {
 static struct gen_pool *s31k_pool;
 static atomic_t s31k_sram_peak, s31k_sram_allocs, s31k_sram_fail, s31k_km_allocs;
 static atomic_t s31k_km_bytes;
+static u32 s31k_sram_total = S31K_SRAM_SIZE;
+static unsigned long s31k_sram_b_lo, s31k_sram_b_hi;
+
+/*
+ * Accounting of the pool by kind of request (bytes held, header included,
+ * and their peaks), and the call sites of the requests the pool could not
+ * serve. "mem" in /proc/s31radio prints them, "mem reset" clears the peaks
+ * and the tables.
+ */
+static atomic_t s31k_held_int, s31k_held_ord, s31k_peak_int, s31k_peak_ord;
+static atomic_t s31k_ord_to_km;	/* ordinary requests sent to kmalloc by the reserve */
+
+/*
+ * Bytes of the pool that ordinary requests (ones that do not insist on
+ * internal memory) leave to the internal ones: an ordinary request goes to
+ * kmalloc when it would leave less than this free. 0 is the behaviour of
+ * before (every request tries the pool first); "cfg sramres N".
+ */
+static u32 s31k_sram_reserve;
+
+#define S31K_MISS_SLOTS	24
+struct s31k_miss {
+	u32 ra, size, count, internal;
+};
+static struct s31k_miss s31k_miss[S31K_MISS_SLOTS];
+static u32 s31k_miss_other;
+static DEFINE_RAW_SPINLOCK(s31k_miss_lock);
+
+static void s31k_miss_note(u32 ra, u32 size, u32 internal)
+{
+	unsigned long flags;
+	int i;
+
+	raw_spin_lock_irqsave(&s31k_miss_lock, flags);
+	for (i = 0; i < S31K_MISS_SLOTS; i++) {
+		struct s31k_miss *m = &s31k_miss[i];
+
+		if (!m->count) {
+			m->ra = ra;
+			m->size = size;
+			m->internal = internal;
+		}
+		if (m->ra == ra && m->size == size && m->internal == internal) {
+			m->count++;
+			break;
+		}
+	}
+	if (i == S31K_MISS_SLOTS)
+		s31k_miss_other++;
+	raw_spin_unlock_irqrestore(&s31k_miss_lock, flags);
+}
+
+static void s31k_peak(atomic_t *peak, int v)
+{
+	int old = atomic_read(peak);
+
+	while (v > old && !atomic_try_cmpxchg(peak, &old, v))
+		;
+}
 
 static bool s31k_is_sram(const void *p)
 {
-	return (unsigned long)p >= S31K_SRAM_BASE &&
-	       (unsigned long)p < S31K_SRAM_BASE + S31K_SRAM_SIZE;
+	unsigned long a = (unsigned long)p;
+
+	return (a >= S31K_SRAM_BASE && a < S31K_SRAM_BASE + S31K_SRAM_SIZE) ||
+	       (a >= s31k_sram_b_lo && a < s31k_sram_b_hi);
 }
 
-void *s31k_malloc(u32 size, u32 internal)
+static void *s31k_malloc_ra(u32 size, u32 internal, u32 ra)
 {
 	struct s31k_hdr *h;
 	u32 total;
@@ -1170,21 +1252,34 @@ void *s31k_malloc(u32 size, u32 internal)
 	if (!size)
 		size = 1;
 	total = ALIGN(size + sizeof(*h), 16);
+	if (!internal && s31k_sram_reserve &&
+	    gen_pool_avail(s31k_pool) < (size_t)total + s31k_sram_reserve) {
+		atomic_inc(&s31k_ord_to_km);
+		h = NULL;
+		goto ordinary;
+	}
 	h = (void *)gen_pool_alloc(s31k_pool, total);
 	if (h) {
 		h->size = total;
 		h->magic = S31K_HDR_MAGIC;
+		h->internal = internal;
+		h->ra = ra;
 		atomic_inc(&s31k_sram_allocs);
-		used = S31K_SRAM_SIZE - gen_pool_avail(s31k_pool);
-		if (used > atomic_read(&s31k_sram_peak))
-			atomic_set(&s31k_sram_peak, used);
+		used = s31k_sram_total - gen_pool_avail(s31k_pool);
+		s31k_peak(&s31k_sram_peak, used);
+		if (internal)
+			s31k_peak(&s31k_peak_int, atomic_add_return(total, &s31k_held_int));
+		else
+			s31k_peak(&s31k_peak_ord, atomic_add_return(total, &s31k_held_ord));
 		return h + 1;
 	}
 	atomic_inc(&s31k_sram_fail);
+	s31k_miss_note(ra, size, internal);
 	if (internal) {
 		pr_err_ratelimited("internal SRAM exhausted (%u bytes asked)\n", size);
 		return NULL;
 	}
+ordinary:
 	p = kmalloc(size, s31k_atomic() ? GFP_ATOMIC : GFP_KERNEL);
 	if (p) {
 		atomic_inc(&s31k_km_allocs);
@@ -1193,9 +1288,19 @@ void *s31k_malloc(u32 size, u32 internal)
 	return p;
 }
 
+/*
+ * The payload's allocation wrappers jump here (tail calls), so the return
+ * address is the call site in the library.
+ */
+void *s31k_malloc(u32 size, u32 internal)
+{
+	return s31k_malloc_ra(size, internal, (u32)(unsigned long)__builtin_return_address(0));
+}
+
 void *s31k_zalloc(u32 size, u32 internal)
 {
-	void *p = s31k_malloc(size, internal);
+	void *p = s31k_malloc_ra(size, internal,
+				 (u32)(unsigned long)__builtin_return_address(0));
 
 	if (p)
 		memset(p, 0, size);
@@ -1219,6 +1324,7 @@ void s31k_free(void *p)
 		return;
 	}
 	h->magic = 0;
+	atomic_sub(h->size, h->internal ? &s31k_held_int : &s31k_held_ord);
 	gen_pool_free(s31k_pool, (unsigned long)h, h->size);
 }
 
@@ -1228,17 +1334,74 @@ void *s31k_realloc(void *p, u32 size, u32 internal)
 	void *n;
 
 	if (!p)
-		return s31k_malloc(size, internal);
+		return s31k_malloc_ra(size, internal,
+				      (u32)(unsigned long)__builtin_return_address(0));
 	if (s31k_is_sram(p))
 		old = ((struct s31k_hdr *)p - 1)->size - sizeof(struct s31k_hdr);
 	else
 		old = ksize(p);
-	n = s31k_malloc(size, internal);
+	n = s31k_malloc_ra(size, internal, (u32)(unsigned long)__builtin_return_address(0));
 	if (!n)
 		return NULL;
 	memcpy(n, p, min(old, size));
 	s31k_free(p);
 	return n;
+}
+
+int s31k_mem_set(const char *what, u32 val)
+{
+	if (!strcmp(what, "sramres")) {
+		WRITE_ONCE(s31k_sram_reserve, min_t(u32, val, s31k_sram_total));
+		pr_info("mem: ordinary requests leave %u bytes of the pool to internal ones\n",
+			s31k_sram_reserve);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* "mem": the pool by kind of request and the call sites it refused. */
+void s31k_mem_show(bool reset)
+{
+	struct s31k_miss m[S31K_MISS_SLOTS];
+	unsigned long flags;
+	u32 other;
+	int i;
+
+	if (s31k_sram_b_hi)
+		pr_info("mem: pool %u bytes: A %08lx..%08lx, B %08lx..%08lx\n", s31k_sram_total,
+			S31K_SRAM_BASE, S31K_SRAM_BASE + S31K_SRAM_SIZE, s31k_sram_b_lo,
+			s31k_sram_b_hi);
+	else
+		pr_info("mem: pool %u bytes: A %08lx..%08lx, no B\n", s31k_sram_total,
+			S31K_SRAM_BASE, S31K_SRAM_BASE + S31K_SRAM_SIZE);
+	pr_info("mem: free %zu, peak in use %d; held by internal requests %d (peak %d), by ordinary %d (peak %d)\n",
+		gen_pool_avail(s31k_pool), atomic_read(&s31k_sram_peak),
+		atomic_read(&s31k_held_int), atomic_read(&s31k_peak_int),
+		atomic_read(&s31k_held_ord), atomic_read(&s31k_peak_ord));
+	pr_info("mem: allocs %d, misses %d, kmalloc overflow %d (%d by the reserve of %u), %d bytes live\n",
+		atomic_read(&s31k_sram_allocs), atomic_read(&s31k_sram_fail),
+		atomic_read(&s31k_km_allocs), atomic_read(&s31k_ord_to_km), s31k_sram_reserve,
+		atomic_read(&s31k_km_bytes));
+	raw_spin_lock_irqsave(&s31k_miss_lock, flags);
+	memcpy(m, s31k_miss, sizeof(m));
+	other = s31k_miss_other;
+	if (reset) {
+		memset(s31k_miss, 0, sizeof(s31k_miss));
+		s31k_miss_other = 0;
+	}
+	raw_spin_unlock_irqrestore(&s31k_miss_lock, flags);
+	for (i = 0; i < S31K_MISS_SLOTS && m[i].count; i++)
+		pr_info("mem: miss %s %5u bytes from %pS: %u\n",
+			m[i].internal ? "internal" : "ordinary", m[i].size,
+			(void *)(unsigned long)m[i].ra, m[i].count);
+	if (other)
+		pr_info("mem: misses from other call sites: %u\n", other);
+	if (reset) {
+		atomic_set(&s31k_sram_peak, s31k_sram_total - gen_pool_avail(s31k_pool));
+		atomic_set(&s31k_peak_int, atomic_read(&s31k_held_int));
+		atomic_set(&s31k_peak_ord, atomic_read(&s31k_held_ord));
+		pr_info("mem: peaks and call site table reset\n");
+	}
 }
 
 u32 s31k_free_heap(void)
@@ -1417,7 +1580,7 @@ int s31k_radio_cpu(void)
 /* Bytes of the SRAM pool in use, and bytes of kmalloc fallback memory live. */
 void s31k_mem(u32 *sram_used, u32 *sram_peak, u32 *km_live)
 {
-	*sram_used = S31K_SRAM_SIZE - gen_pool_avail(s31k_pool);
+	*sram_used = s31k_sram_total - gen_pool_avail(s31k_pool);
 	*sram_peak = atomic_read(&s31k_sram_peak);
 	*km_live = atomic_read(&s31k_km_bytes);
 }
@@ -1461,8 +1624,8 @@ void s31k_stat(void)
 	unsigned long flags;
 	int n;
 
-	pr_info("stat: sram pool %lu bytes, used %zu, peak %d, allocs %d, misses %d; kmalloc overflow %d allocs, %d bytes live\n",
-		S31K_SRAM_SIZE, (size_t)S31K_SRAM_SIZE - gen_pool_avail(s31k_pool),
+	pr_info("stat: sram pool %u bytes, used %zu, peak %d, allocs %d, misses %d; kmalloc overflow %d allocs, %d bytes live\n",
+		s31k_sram_total, (size_t)s31k_sram_total - gen_pool_avail(s31k_pool),
 		atomic_read(&s31k_sram_peak), atomic_read(&s31k_sram_allocs),
 		atomic_read(&s31k_sram_fail), atomic_read(&s31k_km_allocs),
 		atomic_read(&s31k_km_bytes));
@@ -1529,6 +1692,38 @@ static int s31k_iram_install(void)
 	return 0;
 }
 
+/*
+ * Block B: ask OpenSBI where its M-mode region ends. An OpenSBI without the
+ * call answers "not supported" (the error is the only thing looked at: the
+ * call cannot touch memory), and the pool stays block A.
+ */
+static void s31k_sram_add_b(void)
+{
+	unsigned long ext = SBI_EXT_VENDOR_START +
+			    (sbi_get_mvendorid() & (SBI_EXT_VENDOR_END - SBI_EXT_VENDOR_START));
+	struct sbiret r = sbi_ecall(ext, S31_SBI_SRAM_FREE_BASE, 0, 0, 0, 0, 0, 0);
+	unsigned long lo = r.value;
+
+	if (r.error) {
+		pr_info("mem: OpenSBI does not tell where its region ends (%ld): pool is block A only\n",
+			r.error);
+		return;
+	}
+	if (lo < S31K_SRAM_B_MIN || lo >= S31K_SRAM_B_END || !IS_ALIGNED(lo, SZ_4K)) {
+		pr_warn("mem: OpenSBI's region ends at %08lx: not believed, pool is block A only\n", lo);
+		return;
+	}
+	if (gen_pool_add(s31k_pool, lo, S31K_SRAM_B_END - lo, -1)) {
+		pr_warn("mem: block B %08lx..%08lx not added\n", lo, S31K_SRAM_B_END);
+		return;
+	}
+	s31k_sram_b_lo = lo;
+	WRITE_ONCE(s31k_sram_b_hi, S31K_SRAM_B_END);
+	s31k_sram_total += S31K_SRAM_B_END - lo;
+	pr_info("mem: block B %08lx..%08lx added (OpenSBI ends at %08lx), pool %u bytes\n", lo,
+		S31K_SRAM_B_END, lo, s31k_sram_total);
+}
+
 int s31k_init(void)
 {
 	static struct s31k_task *timer_task;
@@ -1544,6 +1739,7 @@ int s31k_init(void)
 	ret = gen_pool_add(s31k_pool, S31K_SRAM_BASE, S31K_SRAM_SIZE, -1);
 	if (ret)
 		return ret;
+	s31k_sram_add_b();
 	if (!cpu_online(s31k_cpu))
 		s31k_cpu = 0;
 	/* The timer thread is a radio task like the library's own. */
