@@ -13,3 +13,12 @@ config RISCV_SBI_CPUIDLE
 	  Select this option to enable RISC-V SBI firmware based CPU idle
 	  driver for RISC-V systems. This drivers also supports hierarchical
 	  DT based layout of the idle state.
+
+config ESP32S31_CPUIDLE
+	bool "ESP32-S31 idle state with a lower CPU clock"
+	depends on ARCH_ESPRESSIF && !RISCV_SBI_CPUIDLE
+	help
+	  Two idle states for the ESP32-S31: wfi, and wfi with the CPU clock
+	  of the hart pair lowered to 40 MHz (or 80 MHz) while both harts are
+	  in it. The second state is disabled until enabled at run time
+	  (/proc/s31idle or the cpuidle sysfs "disable" files).
